@@ -2606,6 +2606,28 @@ function trackCommercialEvent(
   });
 }
 
+function getUnexpiredUrlIdToken(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const raw = new URLSearchParams(window.location.search).get("id_token");
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parts = raw.split(".");
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"))) as { exp?: number };
+    const now = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp === "number" && payload.exp > now + 2) {
+      return raw;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function getShopifySessionToken(requestUrl: string): Promise<string | null> {
   if (typeof window === "undefined" || getDemoModeFromUrl()) {
     return null;
@@ -2614,15 +2636,17 @@ async function getShopifySessionToken(requestUrl: string): Promise<string | null
   const host = getHostFromUrl();
   const shop = getShopFromUrl();
 
-  if (!host) {
-    console.warn("[Shopify session token] host parameter missing", { requestUrl, shop });
-    return null;
-  }
-
   for (let attempt = 1; attempt <= 5; attempt += 1) {
     const idToken = window.shopify?.idToken;
 
     if (!idToken) {
+      const urlToken = getUnexpiredUrlIdToken();
+      if (urlToken) {
+        return urlToken;
+      }
+      if (!host && !shop) {
+        return null;
+      }
       console.info("[Shopify session token] idToken unavailable, waiting", {
         requestUrl,
         attempt,
@@ -2636,13 +2660,9 @@ async function getShopifySessionToken(requestUrl: string): Promise<string | null
 
     try {
       const token = await idToken();
-      console.info("[Shopify session token] retrieved", {
-        requestUrl,
-        host,
-        shop,
-        tokenLength: token.length,
-      });
-      return token;
+      if (token) {
+        return token;
+      }
     } catch (error) {
       console.warn("[Shopify session token] retrieval failed", {
         requestUrl,
@@ -2651,19 +2671,15 @@ async function getShopifySessionToken(requestUrl: string): Promise<string | null
         shop,
         message: error instanceof Error ? error.message : "Unknown error",
       });
+      const urlToken = getUnexpiredUrlIdToken();
+      if (urlToken) {
+        return urlToken;
+      }
       await wait(150 * attempt);
     }
   }
 
-  console.warn("[Shopify session token] unavailable after retries", {
-    requestUrl,
-    host,
-    shop,
-    hasShopifyGlobal: Boolean(window.shopify),
-    hasIdToken: Boolean(window.shopify?.idToken),
-  });
-
-  return null;
+  return getUnexpiredUrlIdToken();
 }
 
 function wait(ms: number): Promise<void> {
