@@ -21,7 +21,7 @@ import {
 
 const config = loadConfigOrExit();
 const stateStore = new MemoryOAuthStateStore();
-const { sessionStore, variantStore, supplyChainStore } = await createStores(config);
+const { sessionStore, variantStore, supplyChainStore, aiUsageStore } = await createStores(config);
 const distDir = resolve(process.cwd(), "dist");
 
 const server = createServer(async (request, response) => {
@@ -87,6 +87,7 @@ const server = createServer(async (request, response) => {
           await handleAppUninstalledWebhook(rawBody, headers, config, sessionStore, [
             variantStore,
             supplyChainStore,
+            { aiUsageLog: aiUsageStore },
           ]);
           response.writeHead(200);
           response.end("ok");
@@ -111,6 +112,7 @@ const server = createServer(async (request, response) => {
           await handleShopRedactWebhook(rawBody, headers, config, sessionStore, [
             variantStore,
             supplyChainStore,
+            { aiUsageLog: aiUsageStore },
           ]);
           response.writeHead(200);
           response.end("ok");
@@ -141,6 +143,7 @@ const server = createServer(async (request, response) => {
           sessionStore,
           prisma: variantStore,
           supplyChain: supplyChainStore,
+          aiUsageStore,
           config,
           authorizationHeader: request.headers.authorization || null,
           billingStatusResolver: (shop, authenticatedStore) => getBillingStatusForShop(shop, authenticatedStore),

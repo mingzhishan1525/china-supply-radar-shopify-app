@@ -22,6 +22,7 @@ import {
 } from "@shopify/polaris";
 import { redirectToShopifyBillingApproval } from "./billingRedirect";
 import { withSessionTokenRetry } from "./sessionRetry";
+import { AiCopilotCard } from "./AiCopilotCard";
 import enTranslations from "@shopify/polaris/locales/en.json";
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
@@ -45,7 +46,7 @@ const tabs = [
 ];
 
 const dayMs = 24 * 60 * 60 * 1000;
-const today = new Date("2026-06-12T00:00:00.000Z");
+const today = new Date();
 const emptyStateImage =
   "https://cdn.shopify.com/s/files/1/0759/7459/3952/files/empty-state-supply-chain.png";
 const screenshotPreviews = [
@@ -193,11 +194,14 @@ type BillingState =
   | { status: "error"; billing?: undefined; error: string }
   | { status: "ready"; billing: BillingStatus; error?: undefined };
 
+type BillingPlanCode = "FREE" | "AI_PRO" | "AI_BUSINESS" | "PRO";
+
 type BillingStatus = {
   active: boolean;
-  plan: "FREE" | "PRO";
+  plan: BillingPlanCode;
   subscribed: boolean;
   planName: string | null;
+  priceAmount?: number | null;
   status: string | null;
   subscriptionId: string | null;
   cancelAtPeriodEnd: boolean;
@@ -208,12 +212,17 @@ type BillingStatusPayload = {
   shop: string;
   billing: BillingStatus;
   entitlements: {
-    plan: "FREE" | "PRO";
+    plan: BillingPlanCode;
+    isPaid?: boolean;
     skuLimit: number | null;
     supplierLimit: number | null;
     inventoryIntelligence: boolean;
     supplierIntelligence: boolean;
     weeklyAlerts: boolean;
+    aiMonthlyLimit?: number;
+    aiDiagnosis?: boolean;
+    aiWeeklyBrief?: boolean;
+    aiBatchPurchasePlan?: boolean;
   };
 };
 
@@ -532,7 +541,7 @@ export default function App() {
     };
   }, [shop]);
 
-  const startBilling = async () => {
+  const startBilling = async (plan: "AI_PRO" | "AI_BUSINESS" = "AI_PRO") => {
     if (!shop) {
       return;
     }
@@ -541,11 +550,14 @@ export default function App() {
     try {
       trackCommercialEvent("upgrade_click", {
         feature: tabs[selectedTab]?.id || "unknown",
-        plan: "FREE",
+        plan,
       });
       const payload = await fetchJson<BillingSubscribePayload>(
         `/api/billing/create?shop=${encodeURIComponent(shop)}`,
-        { method: "POST" },
+        {
+          method: "POST",
+          body: JSON.stringify({ plan }),
+        },
       );
       redirectToShopifyBillingApproval(payload.confirmationUrl);
     } catch (error) {
@@ -652,8 +664,8 @@ export default function App() {
       ]}
     >
       {billingState.status === "ready" && !isPro ? (
-        <Banner title="Start free with one SKU and one supplier" tone="info">
-          <p>Sync products and orders first. We select one physical SKU, preferring stock with recent sales. Add a supplier and map this SKU in Suppliers, then refresh recommendations. Mapping keeps your selected SKU fixed. Pro unlocks more SKUs and suppliers.</p>
+        <Banner title="Free plan active: up to 50 SKUs, 5 suppliers, and 2 AI checks/month" tone="info">
+          <p>Sync products and orders, map your Chinese suppliers, and run deterministic reorder + 2027 Chinese New Year risk checks free for up to 50 active SKUs. Upgrade to AI Pro ($9.99/mo, flat pricing with no GMV tax) for 300 SKUs and weekly AI reorder briefs.</p>
         </Banner>
       ) : null}
       <Tabs
@@ -737,6 +749,7 @@ export default function App() {
         ) : null}
         {selectedTab === 3 ? (
           <Recommendations
+            shop={shop}
             recommendations={recommendations}
             reorderQueue={reorderQueue}
             products={productsState.snapshots}
@@ -744,6 +757,7 @@ export default function App() {
             productInsights={productInsights}
             isSyncingOrders={isSyncingOrders}
             onSyncOrders={syncOrders}
+            onStartBilling={startBilling}
           />
         ) : null}
         {selectedTab === 4 ? <HolidayCalendar /> : null}
@@ -856,23 +870,39 @@ function LandingPage() {
           <div className="pricingGrid">
             <PlanCard
               name="Free"
-              price="$0"
-              features={["3 SKUs monitoring", "Basic inventory dashboard", "Limited insights"]}
+              price="$0/month"
+              features={[
+                "Up to 50 active SKUs & 5 suppliers",
+                "Deterministic stock coverage & reorder dates",
+                "China holiday delay risk calendar",
+                "2 AI inventory risk checks / month",
+              ]}
               action="Start Free"
             />
             <PlanCard
-              name="Pro"
-              price="$29/month"
+              name="AI Pro"
+              price="$9.99/month"
               featured
               features={[
-                "Unlimited SKUs",
-                "Inventory risk prediction",
-                "Reorder forecasting",
-                "China holiday delay detection",
-                "Supplier risk insights",
-                "Weekly alerts",
+                "Up to 300 active SKUs & unlimited suppliers",
+                "Flat pricing — no GMV growth tax",
+                "30 AI inventory diagnoses / month",
+                "Weekly AI reorder & CNY brief",
+                "Chrome Extension Pro entitlement",
               ]}
-              action="Start $29/month"
+              action="Start AI Pro $9.99/mo"
+            />
+            <PlanCard
+              name="AI Business"
+              price="$29.99/month"
+              features={[
+                "Unlimited SKUs & suppliers",
+                "150 AI analyses / month",
+                "Batch SKU purchase plan & MOQ guidance",
+                "China factory shutdown buffer modeling",
+                "Chrome Extension Pro entitlement",
+              ]}
+              action="Start AI Business $29.99/mo"
             />
           </div>
         </div>
@@ -881,7 +911,7 @@ function LandingPage() {
       <section className="finalCta">
         <div className="landingShell">
           <h2>Never miss a stockout again</h2>
-          <Button variant="primary" url="/onboarding">Start $29/month</Button>
+          <Button variant="primary" url="/onboarding">Start Free or AI Pro ($9.99/mo)</Button>
         </div>
       </section>
     </div>
@@ -974,6 +1004,9 @@ function PrivacyPolicyPage() {
       <h2>How Data Is Used</h2>
       <p>
         Data is used to calculate daily sales, stock coverage, reorder recommendations, supplier risk, and China holiday delay alerts.
+        When you invoke an optional AI Inventory Diagnosis or Weekly AI Reorder Brief, only anonymized, aggregated SKU-level metrics
+        (SKU label, stock count, daily velocity, coverage days, lead time, MOQ, and holiday window) are sent to our server-side AI
+        gateway. Customer PII, shop domains, and supplier contact emails/phones are stripped prior to AI processing.
         The app does not write orders, modify checkout, or change Shopify store data.
       </p>
       <h2>Retention And Deletion</h2>
@@ -1002,7 +1035,7 @@ function TermsOfServicePage() {
       </p>
       <h2>Billing</h2>
       <p>
-        Paid subscriptions must be processed through Shopify Billing. The public Pro plan is $29/month when billing is enabled and approved.
+        Paid subscriptions are processed through Shopify Billing. Available recurring plans include AI Pro ($9.99/month) and AI Business ($29.99/month), plus continued support for legacy Pro ($29/month) subscribers.
       </p>
       <h2>Acceptable Use</h2>
       <p>
@@ -1082,7 +1115,7 @@ function Overview({
   onOpenQueue: () => void;
   billingState: BillingState;
   isStartingBilling: boolean;
-  onStartBilling: () => void;
+  onStartBilling: (plan?: "AI_PRO" | "AI_BUSINESS") => void;
   onCancelBilling: () => void;
   isCancellingBilling: boolean;
 }) {
@@ -1228,20 +1261,38 @@ function BillingButton({
 }: {
   billingState: BillingState;
   loading: boolean;
-  onStartBilling: () => void;
+  onStartBilling: (plan?: "AI_PRO" | "AI_BUSINESS") => void;
 }) {
   if (billingState.status === "ready" && billingState.billing.subscribed) {
-    return <Button disabled>Subscription active</Button>;
+    const activeLabel = billingState.billing.planName || billingState.billing.plan;
+    return (
+      <InlineStack gap="200">
+        <Button disabled>{`${activeLabel} active`}</Button>
+        {billingState.billing.plan === "AI_PRO" ? (
+          <Button onClick={() => onStartBilling("AI_BUSINESS")} loading={loading}>
+            Upgrade to AI Business ($29.99/mo)
+          </Button>
+        ) : null}
+      </InlineStack>
+    );
   }
 
   return (
-    <Button
-      variant="primary"
-      onClick={onStartBilling}
-      loading={loading || billingState.status === "loading"}
-    >
-      Start $29/month
-    </Button>
+    <InlineStack gap="200">
+      <Button
+        variant="primary"
+        onClick={() => onStartBilling("AI_PRO")}
+        loading={loading || billingState.status === "loading"}
+      >
+        Start AI Pro ($9.99/mo)
+      </Button>
+      <Button
+        onClick={() => onStartBilling("AI_BUSINESS")}
+        loading={loading || billingState.status === "loading"}
+      >
+        AI Business ($29.99/mo)
+      </Button>
+    </InlineStack>
   );
 }
 
@@ -1257,8 +1308,10 @@ function BillingSummary({ billingState, onCancel, cancelling }: { billingState: 
   if (billingState.status === "ready" && billingState.billing.subscribed) {
     return (
       <BlockStack gap="200">
-        <Text as="p" tone="success">Shopify subscription active.</Text>
-        <Button tone="critical" onClick={onCancel} loading={cancelling}>Cancel Pro subscription</Button>
+        <Text as="p" tone="success">
+          {`Shopify subscription active (${billingState.billing.planName || billingState.billing.plan}).`}
+        </Text>
+        <Button tone="critical" onClick={onCancel} loading={cancelling}>Cancel subscription</Button>
       </BlockStack>
     );
   }
@@ -1266,12 +1319,12 @@ function BillingSummary({ billingState, onCancel, cancelling }: { billingState: 
   if (billingState.status === "ready" && billingState.billing.status) {
     return (
       <Text as="p" tone="critical">
-        Shopify subscription status is {billingState.billing.status}. Start billing again to restore Pro access.
+        Shopify subscription status is {billingState.billing.status}. Start billing again to restore paid AI access.
       </Text>
     );
   }
 
-  return <Text as="p" tone="subdued">Pro access requires Shopify Billing approval.</Text>;
+  return <Text as="p" tone="subdued">Free includes 50 SKUs &amp; 2 AI checks/month. Upgrade via Shopify Billing for AI Pro ($9.99/mo) or AI Business ($29.99/mo) with no GMV tax.</Text>;
 }
 
 function Orders({
@@ -1350,6 +1403,7 @@ function Orders({
 }
 
 function Recommendations({
+  shop,
   recommendations,
   reorderQueue,
   products,
@@ -1357,7 +1411,9 @@ function Recommendations({
   productInsights,
   isSyncingOrders,
   onSyncOrders,
+  onStartBilling,
 }: {
+  shop: string | null;
   recommendations: Recommendation[];
   reorderQueue: ReorderQueueItem[];
   products: VariantSnapshot[];
@@ -1365,6 +1421,7 @@ function Recommendations({
   productInsights: ProductInsight[];
   isSyncingOrders: boolean;
   onSyncOrders: () => void;
+  onStartBilling: (plan?: "AI_PRO" | "AI_BUSINESS") => void;
 }) {
   if (recommendations.length === 0) {
     return (
@@ -1386,6 +1443,12 @@ function Recommendations({
 
   return (
     <BlockStack gap="400">
+      <AiCopilotCard
+        shop={shop}
+        hasRecommendations={recommendations.length > 0}
+        fetchJson={fetchJson}
+        onStartBilling={onStartBilling}
+      />
       <Card>
         <BlockStack gap="400">
           <Text as="h2" variant="headingMd">Recommended Reorder Timing</Text>
@@ -1429,7 +1492,7 @@ function Suppliers({
 
   const [createError, setCreateError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
-  const freeLimitReached = !isPro && suppliers.length >= 1;
+  const freeLimitReached = !isPro && suppliers.length >= 5;
 
   const create = async () => {
     if (!shop || !draft.name.trim()) {
@@ -1482,7 +1545,7 @@ function Suppliers({
           </InlineGrid>
           <TextField label="Notes" value={draft.notes} onChange={(value) => setDraft({ ...draft, notes: value })} autoComplete="off" multiline={3} />
           {createError ? <Banner tone="critical"><p>{createError}</p></Banner> : null}
-          {freeLimitReached ? <Text as="p" tone="subdued">Your free supplier is ready. Map it to your SKU below. Pro is required to add another supplier.</Text> : null}
+          {freeLimitReached ? <Text as="p" tone="subdued">Free includes up to 5 suppliers. Upgrade to AI Pro ($9.99/mo) for unlimited suppliers.</Text> : null}
           <Button variant="primary" onClick={create} loading={isCreating} disabled={!shop || !draft.name.trim() || freeLimitReached || isCreating}>Add supplier</Button>
         </BlockStack>
       </Card>
@@ -1509,10 +1572,10 @@ function Suppliers({
               <List.Item>Contact: {supplier.contactEmail || supplier.contactName || "Not set"}</List.Item>
               <List.Item>Notes: {supplier.notes || "None"}</List.Item>
             </List>
-            {isPro ? <InlineStack gap="200">
+            <InlineStack gap="200">
               <Button onClick={() => updateSupplier(shop, supplier, { leadTimeDays: supplier.leadTimeDays + 1 }, onChanged)}>+1 lead day</Button>
               <Button tone="critical" onClick={() => deleteSupplier(shop, supplier.id, onChanged)}>Delete</Button>
-            </InlineStack> : null}
+            </InlineStack>
           </BlockStack>
         </Card>
       ))}
@@ -1554,7 +1617,7 @@ function Settings({
   shop: string | null;
   billingState: BillingState;
   isStartingBilling: boolean;
-  onStartBilling: () => void;
+  onStartBilling: (plan?: "AI_PRO" | "AI_BUSINESS") => void;
   onCancelBilling: () => void;
   isCancellingBilling: boolean;
 }) {

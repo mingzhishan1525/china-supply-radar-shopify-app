@@ -3,11 +3,13 @@ import { PrismaSessionStore, MemorySessionStore } from "./sessionStore.ts";
 import { refreshShopifyOfflineAccessToken } from "./oauth.ts";
 import { MemoryVariantSnapshotStore } from "./variantSnapshotStore.ts";
 import { MemorySupplyChainStore } from "./memorySupplyChainStore.ts";
+import { MemoryAiUsageStore, PrismaAiUsageStore } from "./ai/usageStore.ts";
 
 export async function createStores(config: AppConfig) {
   if (process.env.SESSION_STORE === "memory") {
     const variantStore = new MemoryVariantSnapshotStore();
     const supplyChainStore = new MemorySupplyChainStore();
+    const aiUsageStore = new MemoryAiUsageStore();
 
     return {
       sessionStore: new MemorySessionStore(
@@ -16,6 +18,7 @@ export async function createStores(config: AppConfig) {
       ),
       variantStore,
       supplyChainStore,
+      aiUsageStore,
     };
   }
 
@@ -30,5 +33,6 @@ export async function createStores(config: AppConfig) {
     ),
     variantStore: prisma,
     supplyChainStore: prisma,
+    aiUsageStore: new PrismaAiUsageStore(prisma),
   };
 }

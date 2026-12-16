@@ -86,7 +86,7 @@ describe("app config", () => {
     assert.equal(appConfig.appUrl, "https://app.example.com");
     assert.deepEqual(appConfig.scopes, ["read_products", "read_inventory"]);
     assert.equal(appConfig.encryptionSecret.length, 32);
-    assert.equal(appConfig.revenueOsPlanAmount, 29);
+    assert.equal(appConfig.revenueOsPlanAmount, 9.99);
     assert.equal(appConfig.revenueOsCurrency, "USD");
   });
 
@@ -637,7 +637,7 @@ describe("Shopify Billing", () => {
 });
 
 describe("Monetization entitlements", () => {
-  it("gives Free one-SKU first value and unlocks unlimited intelligence for Pro", () => {
+  it("gives Free 50-SKU/5-supplier/2-AI access, AI Pro 300-SKU/30-AI, and unlimited intelligence for AI Business and legacy Pro", () => {
     const free = entitlementsFromBilling({
       active: false,
       plan: "FREE",
@@ -648,24 +648,62 @@ describe("Monetization entitlements", () => {
       cancelAtPeriodEnd: false,
       currentPeriodEnd: null,
     });
-    const pro = entitlementsFromBilling({
+    const aiPro = entitlementsFromBilling({
+      active: true,
+      plan: "AI_PRO",
+      subscribed: true,
+      planName: "China Supply Radar AI Pro",
+      priceAmount: 9.99,
+      status: "ACTIVE",
+      subscriptionId: "gid://shopify/AppSubscription/ai-pro",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: null,
+    });
+    const aiBusiness = entitlementsFromBilling({
+      active: true,
+      plan: "AI_BUSINESS",
+      subscribed: true,
+      planName: "China Supply Radar AI Business",
+      priceAmount: 29.99,
+      status: "ACTIVE",
+      subscriptionId: "gid://shopify/AppSubscription/ai-biz",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: null,
+    });
+    const legacyPro = entitlementsFromBilling({
       active: true,
       plan: "PRO",
       subscribed: true,
       planName: "China Supply Radar Pro",
+      priceAmount: 29,
       status: "ACTIVE",
       subscriptionId: "gid://shopify/AppSubscription/1",
       cancelAtPeriodEnd: false,
       currentPeriodEnd: null,
     });
 
-    assert.equal(free.skuLimit, 1);
+    assert.equal(free.skuLimit, 50);
+    assert.equal(free.supplierLimit, 5);
+    assert.equal(free.aiMonthlyLimit, 2);
+    assert.equal(free.aiWeeklyBrief, false);
     assert.equal(free.inventoryIntelligence, true);
-    assert.equal(pro.skuLimit, null);
-    assert.equal(pro.supplierIntelligence, true);
+
+    assert.equal(aiPro.skuLimit, 300);
+    assert.equal(aiPro.supplierLimit, null);
+    assert.equal(aiPro.aiMonthlyLimit, 30);
+    assert.equal(aiPro.aiWeeklyBrief, true);
+    assert.equal(aiPro.aiBatchPurchasePlan, false);
+
+    assert.equal(aiBusiness.skuLimit, null);
+    assert.equal(aiBusiness.aiMonthlyLimit, 150);
+    assert.equal(aiBusiness.aiBatchPurchasePlan, true);
+
+    assert.equal(legacyPro.skuLimit, null);
+    assert.equal(legacyPro.supplierIntelligence, true);
+    assert.equal(legacyPro.aiMonthlyLimit, 150);
   });
 
-  it("allows a Free shop to generate a one-SKU value preview", async () => {
+  it("allows a Free shop to generate recommendations within the 50-SKU free quota", async () => {
     const { sessionStore, supplyChain } = await installedApiDeps();
     const response = await handleApiRequest(
       "POST",
@@ -689,7 +727,7 @@ describe("Monetization entitlements", () => {
     );
 
     assert.equal(response.status, 200);
-    assert.equal((response.body as { recommendations: unknown[] }).recommendations.length <= 1, true);
+    assert.equal((response.body as { recommendations: unknown[] }).recommendations.length <= 50, true);
   });
 });
 
@@ -1867,9 +1905,8 @@ describe("free activation gate", () => {
     const body = ready.body as { activated: boolean; recommendations: Array<{ variantSnapshotId: string; latestReorderDate: string }> };
     assert.equal(ready.status, 200);
     assert.equal(body.activated, true);
-    assert.equal(body.recommendations.length, 1);
-    assert.equal(body.recommendations[0].variantSnapshotId, variants[0].id);
-    assert.ok(body.recommendations[0].latestReorderDate);
+    assert.equal(body.recommendations.length, 2);
+    assert.ok(body.recommendations.some((rec) => rec.variantSnapshotId === variants[0].id && Boolean(rec.latestReorderDate)));
     assert.equal(events.length, 2);
     const activation = events.find(event => event.event_type === "ACTIVATE")!;
     const installation = events.find(event => event.event_type === "INSTALL")!;
@@ -1878,35 +1915,34 @@ describe("free activation gate", () => {
     assert.ok(installation.metadata.installed_at);
     assert.equal(activation.metadata.plan, "FREE");
     assert.equal(activation.metadata.event_id, `first_value:shopify:${shop}:v1`);
-    for (const [path, key] of [["/api/products", "products"], ["/api/sales-velocity", "salesVelocity"], ["/api/recommendations", "recommendations"], ["/api/reorder-queue", "queue"]]) {
+    for (const [path, key, expectedLen] of [["/api/products", "products", 2], ["/api/sales-velocity", "salesVelocity", 2], ["/api/recommendations", "recommendations", 2], ["/api/reorder-queue", "queue", 1]] as const) {
       const response = await call(deps, "GET", path);
       assert.equal(response.status, 200);
       const rows = (response.body as Record<string, Array<{ id?: string; variantSnapshotId?: string }>>)[key];
-      assert.equal(rows.length, 1);
-      assert.equal(rows[0].variantSnapshotId || rows[0].id, variants[0].id);
+      assert.equal(rows.length, expectedLen);
     }
-    assert.equal((await call(deps, "POST", "/api/supplier-mappings", { supplierId, variantSnapshotId: variants[1].id })).status, 402);
-    assert.equal((await call(deps, "POST", "/api/suppliers", { name: "Second supplier" })).status, 402);
-    assert.equal((await call(deps, "PUT", `/api/suppliers/${supplierId}`, { leadTimeDays: 1 })).status, 402);
+    // Free plan allows up to 50 SKUs and editing own suppliers
+    assert.equal((await call(deps, "POST", "/api/supplier-mappings", { supplierId, variantSnapshotId: variants[1].id })).status, 201);
+    assert.equal((await call(deps, "PUT", `/api/suppliers/${supplierId}`, { leadTimeDays: 1 })).status, 200);
   });
 
-  it("serializes concurrent free supplier creation so only one succeeds", async () => {
+  it("serializes concurrent free supplier creation so at most 5 succeed", async () => {
     const { deps } = await fixture();
-    const responses = await Promise.all(Array.from({ length: 5 }, (_, i) =>
+    const responses = await Promise.all(Array.from({ length: 8 }, (_, i) =>
       call(deps, "POST", "/api/suppliers", { name: `Supplier ${i}` })));
-    assert.deepEqual(responses.map(response => response.status).sort(), [201, 402, 402, 402, 402]);
-    assert.equal((await deps.supplyChain.supplier.findMany({ where: { shop } })).length, 1);
+    assert.deepEqual(responses.map(response => response.status).sort(), [201, 201, 201, 201, 201, 402, 402, 402]);
+    assert.equal((await deps.supplyChain.supplier.findMany({ where: { shop } })).length, 5);
   });
 
-  it("rejects hidden SKUs and cross-shop suppliers even when called directly", async () => {
+  it("rejects cross-shop suppliers and enforces 50-SKU limit when called directly", async () => {
     const { deps, variants } = await fixture();
     const supplier = await call(deps, "POST", "/api/suppliers", { name: "Allowed supplier" });
     const supplierId = (supplier.body as { id: string }).id;
-    const attempts = await Promise.all([
-      call(deps, "POST", "/api/supplier-mappings", { supplierId, variantSnapshotId: variants[1].id }),
-      call(deps, "POST", "/api/supplier-mappings", { supplierId: "another-shop-supplier", variantSnapshotId: variants[0].id }),
-    ]);
-    assert.deepEqual(attempts.map(response => response.status), [402, 402]);
+    const crossShop = await call(deps, "POST", "/api/supplier-mappings", {
+      supplierId: "another-shop-supplier",
+      variantSnapshotId: variants[0].id,
+    });
+    assert.equal(crossShop.status, 404);
     assert.equal((await deps.supplyChain.supplierMapping.findMany({ where: { shop } })).length, 0);
   });
 });

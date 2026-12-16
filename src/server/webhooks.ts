@@ -12,6 +12,7 @@ export type ShopDataCleanupStore = {
   supplierMapping?: DeleteManyModel;
   salesVelocity?: DeleteManyModel;
   recommendation?: DeleteManyModel;
+  aiUsageLog?: DeleteManyModel;
 };
 
 type DeleteManyModel = {
@@ -155,6 +156,7 @@ export async function deleteShopDataForShop(
     store.recommendation,
     store.supplier,
     store.shopSession,
+    store.aiUsageLog,
   ]);
 
   await Promise.all(

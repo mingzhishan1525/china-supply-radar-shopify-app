@@ -149,3 +149,24 @@ model AppEvent {
   metadataJson String?
   createdAt    DateTime @default(now())
 }
+
+model AiUsageLog {
+  id               String   @id @default(cuid())
+  shop             String
+  feature          String
+  plan             String
+  billingMonth     String
+  provider         String   @default("aimarch")
+  model            String
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  totalTokens      Int      @default(0)
+  estimatedCostUsd Float    @default(0)
+  status           String
+  latencyMs        Int      @default(0)
+  errorCode        String?
+  createdAt        DateTime @default(now())
+
+  @@index([shop, billingMonth, status])
+  @@index([shop, createdAt])
+}

@@ -2,9 +2,52 @@ import { createShopifyAdminClient, type ShopifyGraphqlClient } from "../shopify/
 import type { AppConfig } from "./config.ts";
 import type { SessionStore } from "./sessionStore.ts";
 
+export type PlanCode = "FREE" | "AI_PRO" | "AI_BUSINESS" | "PRO";
+export type PaidPlanCode = Exclude<PlanCode, "FREE">;
+
+export type PlanDefinition = {
+  code: PaidPlanCode;
+  name: string;
+  amount: number;
+  currency: "USD";
+  interval: "EVERY_30_DAYS";
+};
+
+export const AI_PRO_PLAN_NAME = "China Supply Radar AI Pro";
+export const AI_PRO_PLAN_AMOUNT = 9.99;
+
+export const AI_BUSINESS_PLAN_NAME = "China Supply Radar AI Business";
+export const AI_BUSINESS_PLAN_AMOUNT = 29.99;
+
+// Legacy Pro ($29/mo) retained for backward compatibility with existing or historical subscriptions.
 export const PRO_PLAN_NAME = "China Supply Radar Pro";
 export const PRO_PLAN_AMOUNT = 29;
 export const PRO_PLAN_CURRENCY = "USD";
+
+export const PAID_PLANS: Record<PaidPlanCode, PlanDefinition> = {
+  AI_PRO: {
+    code: "AI_PRO",
+    name: AI_PRO_PLAN_NAME,
+    amount: AI_PRO_PLAN_AMOUNT,
+    currency: PRO_PLAN_CURRENCY,
+    interval: "EVERY_30_DAYS",
+  },
+  AI_BUSINESS: {
+    code: "AI_BUSINESS",
+    name: AI_BUSINESS_PLAN_NAME,
+    amount: AI_BUSINESS_PLAN_AMOUNT,
+    currency: PRO_PLAN_CURRENCY,
+    interval: "EVERY_30_DAYS",
+  },
+  PRO: {
+    code: "PRO",
+    name: PRO_PLAN_NAME,
+    amount: PRO_PLAN_AMOUNT,
+    currency: PRO_PLAN_CURRENCY,
+    interval: "EVERY_30_DAYS",
+  },
+};
+
 export const MANAGED_PRICING_ERROR = "Managed Pricing Apps cannot use the Billing API";
 export const APP_MANAGED_BILLING_FIX =
   "[FIX REQUIRED] Switch billing model to App-Managed Billing in Shopify Partner Dashboard";
@@ -15,12 +58,24 @@ export function isShopifyBillingTestMode(
   return env.SHOPIFY_BILLING_TEST === "1";
 }
 
+export function normalizeRequestedPlanCode(value: unknown): PaidPlanCode {
+  if (typeof value !== "string") {
+    return "AI_PRO";
+  }
+  const normalized = value.trim().toUpperCase();
+  if (normalized === "AI_PRO" || normalized === "AI_BUSINESS" || normalized === "PRO") {
+    return normalized;
+  }
+  return "AI_PRO";
+}
+
 export type BillingStatus = {
   test?: boolean;
   active: boolean;
-  plan: "FREE" | "PRO";
+  plan: PlanCode;
   subscribed: boolean;
   planName: string | null;
+  priceAmount?: number | null;
   status: string | null;
   subscriptionId: string | null;
   cancelAtPeriodEnd: boolean;
@@ -178,14 +233,24 @@ export async function getBillingStatusForShop(
 ): Promise<BillingStatus> {
   const admin = client || await createShopifyAdminClient(shop, sessionStore);
   const payload = await admin.graphql<ActiveSubscriptionsPayload>(ACTIVE_SUBSCRIPTIONS_QUERY);
-  const subscription = payload.currentAppInstallation.activeSubscriptions.find(isProSubscription);
 
-  if (!subscription) {
+  const matched = payload.currentAppInstallation.activeSubscriptions
+    .map((subscription) => ({
+      subscription,
+      planDef: matchKnownPlan(subscription),
+    }))
+    .find((entry): entry is {
+      subscription: ActiveSubscriptionsPayload["currentAppInstallation"]["activeSubscriptions"][number];
+      planDef: PlanDefinition;
+    } => Boolean(entry.planDef));
+
+  if (!matched) {
     return {
       active: false,
       plan: "FREE",
       subscribed: false,
       planName: null,
+      priceAmount: 0,
       status: null,
       subscriptionId: null,
       cancelAtPeriodEnd: false,
@@ -193,25 +258,31 @@ export async function getBillingStatusForShop(
     };
   }
 
+  const { subscription, planDef } = matched;
+  const isActive = subscription.status === "ACTIVE";
+
   return {
     ...(typeof subscription.test === "boolean" ? { test: subscription.test } : {}),
-    active: subscription.status === "ACTIVE",
-    plan: subscription.status === "ACTIVE" ? "PRO" : "FREE",
-    subscribed: subscription.status === "ACTIVE",
+    active: isActive,
+    plan: isActive ? planDef.code : "FREE",
+    subscribed: isActive,
     planName: subscription.name,
+    priceAmount: isActive ? planDef.amount : 0,
     status: subscription.status,
     subscriptionId: subscription.id,
-    cancelAtPeriodEnd: subscription.status !== "ACTIVE",
+    cancelAtPeriodEnd: !isActive,
     currentPeriodEnd: subscription.currentPeriodEnd,
   };
 }
 
-export async function createProSubscriptionApprovalUrl(
+export async function createSubscriptionApprovalUrl(
   shop: string,
+  planCode: PaidPlanCode,
   config: AppConfig,
   sessionStore: SessionStore,
   client?: ShopifyGraphqlClient,
 ): Promise<string> {
+  const planDef = PAID_PLANS[planCode];
   const admin = client || await createShopifyAdminClient(shop, sessionStore);
   const returnUrl = `${config.appUrl}/billing/return?shop=${encodeURIComponent(shop)}`;
   // Shopify, not a client flag or store-name allowlist, identifies development stores.
@@ -222,7 +293,7 @@ export async function createProSubscriptionApprovalUrl(
     throw new Error("Unable to verify the shop billing environment. Please retry.");
   }
   const payload = await admin.graphql<CreateSubscriptionPayload>(CREATE_SUBSCRIPTION_MUTATION, {
-    name: PRO_PLAN_NAME,
+    name: planDef.name,
     returnUrl,
     test: isShopifyBillingTestMode() || shopInfo.shop.plan.partnerDevelopment,
     lineItems: [
@@ -230,10 +301,10 @@ export async function createProSubscriptionApprovalUrl(
         plan: {
           appRecurringPricingDetails: {
             price: {
-              amount: PRO_PLAN_AMOUNT,
-              currencyCode: PRO_PLAN_CURRENCY,
+              amount: planDef.amount,
+              currencyCode: planDef.currency,
             },
-            interval: "EVERY_30_DAYS",
+            interval: planDef.interval,
           },
         },
       },
@@ -260,6 +331,16 @@ export async function createProSubscriptionApprovalUrl(
   return payload.appSubscriptionCreate.confirmationUrl;
 }
 
+export async function createProSubscriptionApprovalUrl(
+  shop: string,
+  config: AppConfig,
+  sessionStore: SessionStore,
+  client?: ShopifyGraphqlClient,
+  planCode: PaidPlanCode = "PRO",
+): Promise<string> {
+  return createSubscriptionApprovalUrl(shop, planCode, config, sessionStore, client);
+}
+
 export async function cancelProSubscription(
   shop: string,
   sessionStore: SessionStore,
@@ -284,20 +365,36 @@ export async function cancelProSubscription(
   return getBillingStatusForShop(shop, sessionStore, admin);
 }
 
-function isProSubscription(subscription: ActiveSubscriptionsPayload["currentAppInstallation"]["activeSubscriptions"][number]) {
-  return subscription.name === PRO_PLAN_NAME && subscription.lineItems.some((item) => {
-    const pricing = item.plan.pricingDetails;
+function matchKnownPlan(
+  subscription: ActiveSubscriptionsPayload["currentAppInstallation"]["activeSubscriptions"][number],
+): PlanDefinition | null {
+  const candidates = Object.values(PAID_PLANS);
 
-    if (pricing.__typename !== "AppRecurringPricing") {
-      return false;
+  for (const candidate of candidates) {
+    if (subscription.name !== candidate.name) {
+      continue;
     }
 
-    const recurringPricing = pricing as AppRecurringPricingDetails;
+    const matchesPricing = subscription.lineItems.some((item) => {
+      const pricing = item.plan.pricingDetails;
 
-    return (
-      recurringPricing.interval === "EVERY_30_DAYS" &&
-      recurringPricing.price.currencyCode === PRO_PLAN_CURRENCY &&
-      Number(recurringPricing.price.amount) === PRO_PLAN_AMOUNT
-    );
-  });
+      if (pricing.__typename !== "AppRecurringPricing") {
+        return false;
+      }
+
+      const recurringPricing = pricing as AppRecurringPricingDetails;
+
+      return (
+        recurringPricing.interval === candidate.interval &&
+        recurringPricing.price.currencyCode === candidate.currency &&
+        Math.abs(Number(recurringPricing.price.amount) - candidate.amount) < 0.001
+      );
+    });
+
+    if (matchesPricing) {
+      return candidate;
+    }
+  }
+
+  return null;
 }

@@ -12,6 +12,11 @@ export type AppConfig = {
   revenueOsAssetId?: string;
   revenueOsPlanAmount: number;
   revenueOsCurrency: string;
+  aimarchApiBaseUrl?: string;
+  aimarchApiKey?: string;
+  aimarchPrimaryModel?: string;
+  aimarchFallbackModel?: string;
+  aimarchTimeoutMs?: number;
 };
 
 const minimumEncryptionKeyLength = 32;
@@ -52,8 +57,13 @@ export function getAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     revenueOsWorkflowId: env.REVENUE_OS_WORKFLOW_ID || undefined,
     revenueOsCampaignId: env.REVENUE_OS_CAMPAIGN_ID || undefined,
     revenueOsAssetId: env.REVENUE_OS_ASSET_ID || undefined,
-    revenueOsPlanAmount: parseNonNegativeNumber(env.REVENUE_OS_PLAN_AMOUNT, 29),
+    revenueOsPlanAmount: parseNonNegativeNumber(env.REVENUE_OS_PLAN_AMOUNT, 9.99),
     revenueOsCurrency: env.REVENUE_OS_CURRENCY || "USD",
+    aimarchApiBaseUrl: env.AIMARCH_API_BASE_URL?.replace(/\/$/, "") || undefined,
+    aimarchApiKey: env.AIMARCH_API_KEY?.trim() || undefined,
+    aimarchPrimaryModel: env.AIMARCH_PRIMARY_MODEL?.trim() || "deepseek-chat",
+    aimarchFallbackModel: env.AIMARCH_FALLBACK_MODEL?.trim() || undefined,
+    aimarchTimeoutMs: Math.max(3000, Math.min(30000, parseNonNegativeNumber(env.AIMARCH_TIMEOUT_MS, 15000))),
   };
 }
 

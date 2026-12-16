@@ -6,8 +6,10 @@ import { ShopifyTokenError } from "./tokenErrors.ts";
 import {
   BillingConfigurationError,
   cancelProSubscription,
-  createProSubscriptionApprovalUrl,
+  createSubscriptionApprovalUrl,
   getBillingStatusForShop,
+  normalizeRequestedPlanCode,
+  PAID_PLANS,
 } from "./billing.ts";
 import type { AppConfig } from "./config.ts";
 import {
@@ -23,8 +25,15 @@ import {
   syncOrdersAndSalesVelocityForShop,
 } from "./ordersSync.ts";
 import type { SessionStore } from "./sessionStore.ts";
-import { entitlementsFromBilling, FREE_SKU_LIMIT } from "./entitlements.ts";
+import { entitlementsFromBilling, type Entitlements } from "./entitlements.ts";
 import type { BillingStatus } from "./billing.ts";
+import {
+  AiCopilotError,
+  getAiUsageSummaryForShop,
+  runAiInventoryCopilot,
+  type AiCopilotDeps,
+} from "./ai/inventoryCopilot.ts";
+import { MemoryAiUsageStore, type AiUsageStore } from "./ai/usageStore.ts";
 import { trackGrowthEvent } from "./growthTracking.ts";
 import { trackRevenueEvent } from "./revenueTracking.ts";
 import {
@@ -57,10 +66,14 @@ export type ApiDeps = {
   sessionStore: SessionStore;
   prisma: VariantSnapshotPrismaClient;
   supplyChain: SupplyChainClient;
+  aiUsageStore?: AiUsageStore;
+  aiCompletionRunner?: AiCopilotDeps["completionRunner"];
   config?: AppConfig;
   authorizationHeader?: string | null;
   billingStatusResolver?: (shop: string, store: SessionStore) => Promise<BillingStatus>;
 };
+
+const fallbackMemoryAiUsageStore = new MemoryAiUsageStore();
 
 export async function handleApiRequest(
   method: string,
@@ -117,9 +130,14 @@ export async function handleApiRequest(
       if (billing.subscribed && billing.subscriptionId && deps.config) {
         void trackRevenueEvent(deps.config, {
           eventType: "SUBSCRIPTION", shop: session.shop,
-          amount: billing.test ? 0 : deps.config.revenueOsPlanAmount,
+          amount: billing.test ? 0 : (billing.priceAmount || deps.config.revenueOsPlanAmount),
           externalId: `subscription:shopify:${billing.subscriptionId}`,
-          metadata: { trigger: "authenticated_billing_status", subscription_id: billing.subscriptionId, test: billing.test === true },
+          metadata: {
+            trigger: "authenticated_billing_status",
+            subscription_id: billing.subscriptionId,
+            plan: billing.plan,
+            test: billing.test === true,
+          },
         });
       }
 
@@ -178,25 +196,30 @@ export async function handleApiRequest(
       if (!deps.config) {
         throw new ApiError("missing_config", "Billing requires app configuration", 500);
       }
+      const requestedPlan = normalizeRequestedPlanCode((body as Record<string, unknown>)?.plan);
+      const planDef = PAID_PLANS[requestedPlan];
       await trackGrowthEvent(deps.config, {
         eventType: "UPGRADE_CLICK",
         source: "shopify",
         shop: session.shop,
-        metadata: { plan: "FREE", destination: "shopify_billing" },
+        metadata: { plan: requestedPlan, destination: "shopify_billing" },
       });
       await trackGrowthEvent(deps.config, {
         eventType: "CHECKOUT_START",
         source: "shopify",
         shop: session.shop,
-        metadata: { plan: "PRO", price: 29, feature: "billing_create" },
+        metadata: { plan: requestedPlan, price: planDef.amount, feature: "billing_create" },
       });
 
       return {
         status: 200,
         body: {
           shop: session.shop,
-          confirmationUrl: await createProSubscriptionApprovalUrl(
+          plan: requestedPlan,
+          price: planDef.amount,
+          confirmationUrl: await createSubscriptionApprovalUrl(
             session.shop,
+            requestedPlan,
             deps.config,
             deps.sessionStore,
           ),
@@ -220,13 +243,36 @@ export async function handleApiRequest(
       const products = await listVariantSnapshotsForShop(session.shop, deps.prisma);
       const billing = await resolveBillingStatus(session.shop, deps);
       const entitlements = entitlementsFromBilling(billing);
-      const freeId = entitlements.plan === "FREE" ? await freeVariantId(session.shop, deps) : undefined;
+      const allowedList = await allowedVariantOrderForPlan(session.shop, entitlements, deps);
+
+      if (allowedList === null) {
+        return {
+          status: 200,
+          body: {
+            shop: session.shop,
+            totalProductCount: products.length,
+            products,
+            entitlements,
+          },
+        };
+      }
+
+      const rankIndex = new Map<string, number>();
+      allowedList.forEach((id, idx) => rankIndex.set(id, idx));
+      const allowedProducts = products
+        .filter((product) => rankIndex.has(product.id || product.shopifyVariantId))
+        .sort(
+          (a, b) =>
+            (rankIndex.get(a.id || a.shopifyVariantId) ?? 9999) -
+            (rankIndex.get(b.id || b.shopifyVariantId) ?? 9999),
+        );
 
       return {
         status: 200,
         body: {
           shop: session.shop,
-          products: entitlements.plan === "PRO" ? products : products.filter(product => (product.id || product.shopifyVariantId) === freeId).slice(0, FREE_SKU_LIMIT),
+          totalProductCount: products.length,
+          products: allowedProducts,
           entitlements,
         },
       };
@@ -260,14 +306,13 @@ export async function handleApiRequest(
     if (method === "GET" && path === "/api/sales-velocity") {
       const session = await requireInstalledShop(query, deps);
       const entitlements = await getEntitlements(session.shop, deps);
+      const rows = await listSalesVelocityForShop(session.shop, deps.supplyChain);
 
       return {
         status: 200,
         body: {
           shop: session.shop,
-          salesVelocity: entitlements.plan === "PRO"
-            ? await listSalesVelocityForShop(session.shop, deps.supplyChain)
-            : await freeVariantRows(session.shop, deps, await listSalesVelocityForShop(session.shop, deps.supplyChain)),
+          salesVelocity: await filterRowsByPlanSkuLimit(session.shop, entitlements, deps, rows),
           locked: false,
         },
       };
@@ -279,12 +324,28 @@ export async function handleApiRequest(
       if (method === "GET") {
         const entitlements = await getEntitlements(session.shop, deps);
         const suppliers = await listSuppliers(session.shop, deps.supplyChain);
-        return { status: 200, body: { shop: session.shop, suppliers: entitlements.plan === "PRO" ? suppliers : await freeSuppliers(session.shop, deps, suppliers) } };
+        return {
+          status: 200,
+          body: {
+            shop: session.shop,
+            suppliers: entitlements.supplierLimit === null
+              ? suppliers
+              : suppliers.slice(0, entitlements.supplierLimit),
+          },
+        };
       }
 
       if (method === "POST") {
         return await withShopLifecycle(deps.supplyChain, session.shop, async () => {
-          await requireFreeResourceLimit(session.shop, deps, "supplier", (await listSuppliers(session.shop, deps.supplyChain)).length);
+          const entitlements = await getEntitlements(session.shop, deps);
+          const currentSuppliers = await listSuppliers(session.shop, deps.supplyChain);
+          if (entitlements.supplierLimit !== null && currentSuppliers.length >= entitlements.supplierLimit) {
+            throw new ApiError(
+              "pro_required",
+              `Free includes up to ${entitlements.supplierLimit} suppliers; upgrade to AI Pro ($9.99/mo) for unlimited suppliers`,
+              402,
+            );
+          }
           return { status: 201, body: await createSupplier(session.shop, body as Record<string, unknown>, deps.supplyChain) };
         });
       }
@@ -297,12 +358,10 @@ export async function handleApiRequest(
       const id = decodeURIComponent(supplierMatch[1]);
 
       if (method === "PUT") {
-        await requirePro(session.shop, deps, "Supplier intelligence");
         return { status: 200, body: await updateSupplier(session.shop, id, body as Record<string, unknown>, deps.supplyChain) };
       }
 
       if (method === "DELETE") {
-        await requirePro(session.shop, deps, "Supplier intelligence");
         return { status: 200, body: await softDeleteSupplier(session.shop, id, deps.supplyChain) };
       }
     }
@@ -313,20 +372,34 @@ export async function handleApiRequest(
       if (method === "GET") {
         const entitlements = await getEntitlements(session.shop, deps);
         const mappings = await listSupplierMappings(session.shop, deps.supplyChain);
-        return { status: 200, body: { shop: session.shop, mappings: entitlements.plan === "PRO" ? mappings : await freeVariantRows(session.shop, deps, mappings) } };
+        return {
+          status: 200,
+          body: {
+            shop: session.shop,
+            mappings: await filterRowsByPlanSkuLimit(session.shop, entitlements, deps, mappings),
+          },
+        };
       }
 
       if (method === "POST") {
         return await withShopLifecycle(deps.supplyChain, session.shop, async () => {
           const input = body as Record<string, unknown>;
           const entitlements = await getEntitlements(session.shop, deps);
-          if (entitlements.plan === "FREE") {
-            const variantId = await freeVariantId(session.shop, deps);
-            const suppliers = await freeSuppliers(session.shop, deps, await listSuppliers(session.shop, deps.supplyChain));
+          if (entitlements.skuLimit !== null) {
+            const allowedIds = await allowedVariantIdsForPlan(session.shop, entitlements, deps);
             const mappings = await listSupplierMappings(session.shop, deps.supplyChain);
-            if (input.variantSnapshotId !== variantId || input.supplierId !== suppliers[0]?.id
-                || (mappings.length >= FREE_SKU_LIMIT && !mappings.some(mapping => mapping.variantSnapshotId === input.variantSnapshotId))) {
-              throw new ApiError("pro_required", "Free includes one SKU and one supplier; upgrade to add more", 402);
+            const variantId = typeof input.variantSnapshotId === "string" ? input.variantSnapshotId : "";
+            const isExistingMapping = mappings.some((mapping) => mapping.variantSnapshotId === variantId);
+
+            if (
+              (allowedIds !== null && !allowedIds.has(variantId)) ||
+              (!isExistingMapping && mappings.length >= entitlements.skuLimit)
+            ) {
+              throw new ApiError(
+                "pro_required",
+                `Your ${entitlements.plan} plan includes up to ${entitlements.skuLimit} active SKUs; upgrade to add more`,
+                402,
+              );
             }
           }
           // Upserting the same mapping is an idempotent retry, not another SKU.
@@ -342,12 +415,10 @@ export async function handleApiRequest(
       const id = decodeURIComponent(mappingMatch[1]);
 
       if (method === "PUT") {
-        await requirePro(session.shop, deps, "Supplier mapping");
         return { status: 200, body: await updateSupplierMapping(session.shop, id, body as Record<string, unknown>, deps.supplyChain) };
       }
 
       if (method === "DELETE") {
-        await requirePro(session.shop, deps, "Supplier mapping");
         return { status: 200, body: await deleteSupplierMapping(session.shop, id, deps.supplyChain) };
       }
     }
@@ -357,13 +428,12 @@ export async function handleApiRequest(
 
       if (method === "GET") {
         const entitlements = await getEntitlements(session.shop, deps);
+        const rows = await listRecommendations(session.shop, deps.supplyChain);
         return {
           status: 200,
           body: {
             shop: session.shop,
-            recommendations: entitlements.plan === "PRO"
-              ? await listRecommendations(session.shop, deps.supplyChain)
-              : await freeVariantRows(session.shop, deps, await listRecommendations(session.shop, deps.supplyChain)),
+            recommendations: await filterRowsByPlanSkuLimit(session.shop, entitlements, deps, rows),
             locked: false,
           },
         };
@@ -373,14 +443,13 @@ export async function handleApiRequest(
     if (method === "GET" && path === "/api/reorder-queue") {
       const session = await requireInstalledShop(query, deps);
       const entitlements = await getEntitlements(session.shop, deps);
+      const rows = await listReorderQueue(session.shop, deps.supplyChain);
 
       return {
         status: 200,
         body: {
           shop: session.shop,
-          queue: entitlements.plan === "PRO"
-            ? await listReorderQueue(session.shop, deps.supplyChain)
-            : await freeVariantRows(session.shop, deps, await listReorderQueue(session.shop, deps.supplyChain)),
+          queue: await filterRowsByPlanSkuLimit(session.shop, entitlements, deps, rows),
           locked: false,
         },
       };
@@ -390,9 +459,12 @@ export async function handleApiRequest(
       const session = await requireInstalledShop(query, deps);
       const entitlements = await getEntitlements(session.shop, deps);
       const result = await generateRecommendationsForShop(session.shop, deps.supplyChain);
-      const visibleRecommendations = entitlements.plan === "PRO"
-        ? result.recommendations
-        : await freeVariantRows(session.shop, deps, result.recommendations);
+      const visibleRecommendations = await filterRowsByPlanSkuLimit(
+        session.shop,
+        entitlements,
+        deps,
+        result.recommendations,
+      );
       const firstValueRecommendation = visibleRecommendations.find(isFirstValueRecommendation);
 
       if (firstValueRecommendation && deps.config) {
@@ -432,12 +504,45 @@ export async function handleApiRequest(
       return {
         status: 200,
         body: {
-          generatedCount: entitlements.plan === "PRO" ? result.generatedCount : visibleRecommendations.length,
+          generatedCount: entitlements.skuLimit === null ? result.generatedCount : visibleRecommendations.length,
           skippedCount: result.skippedCount,
           recommendations: visibleRecommendations,
           activated: Boolean(firstValueRecommendation),
         },
       };
+    }
+
+    if (method === "GET" && path === "/api/ai/usage") {
+      const session = await requireInstalledShop(query, deps);
+      if (!deps.config) {
+        throw new ApiError("missing_config", "AI configuration is unavailable", 503);
+      }
+      const entitlements = await getEntitlements(session.shop, deps);
+      const usage = await getAiUsageSummaryForShop(
+        session.shop,
+        entitlements,
+        deps.config,
+        deps.aiUsageStore || fallbackMemoryAiUsageStore,
+      );
+      return { status: 200, body: { shop: session.shop, usage } };
+    }
+
+    if (method === "POST" && (path === "/api/ai/diagnose" || path === "/api/ai/weekly-brief")) {
+      const session = await requireInstalledShop(query, deps);
+      if (!deps.config) {
+        throw new ApiError("missing_config", "AI configuration is unavailable", 503);
+      }
+      const entitlements = await getEntitlements(session.shop, deps);
+      const feature = path === "/api/ai/weekly-brief" ? "weekly_brief" : "inventory_diagnosis";
+      const response = await runAiInventoryCopilot(session.shop, feature, entitlements, {
+        config: deps.config,
+        prisma: deps.prisma,
+        supplyChain: deps.supplyChain,
+        aiUsageStore: deps.aiUsageStore || fallbackMemoryAiUsageStore,
+        completionRunner: deps.aiCompletionRunner,
+      });
+
+      return { status: 200, body: { shop: session.shop, ...response } };
     }
 
     return {
@@ -491,6 +596,13 @@ export async function handleApiRequest(
       };
     }
 
+    if (error instanceof AiCopilotError) {
+      return {
+        status: error.status,
+        body: errorBody(error.code, error.message),
+      };
+    }
+
     console.error("[API internal error]", error);
     return {
       status: 500,
@@ -511,66 +623,73 @@ async function getEntitlements(shop: string, deps: ApiDeps) {
   return entitlementsFromBilling(await resolveBillingStatus(shop, deps));
 }
 
-async function requirePro(shop: string, deps: ApiDeps, feature: string) {
-  const entitlements = await getEntitlements(shop, deps);
-
-  if (entitlements.plan !== "PRO") {
-    throw new ApiError(
-      "pro_required",
-      `${feature} requires China Supply Radar Pro`,
-      402,
-    );
+async function allowedVariantOrderForPlan(
+  shop: string,
+  entitlements: Entitlements,
+  deps: ApiDeps,
+): Promise<string[] | null> {
+  if (entitlements.skuLimit === null) {
+    return null;
   }
-}
 
-// Every free endpoint uses the same SKU. Existing mappings pin it after setup;
-// sorting risk lists and taking their first row could expose a different SKU.
-async function freeVariantId(shop: string, deps: ApiDeps): Promise<string | undefined> {
-  const [variants, mappings] = await Promise.all([
+  const [variants, mappings, velocities] = await Promise.all([
     listVariantSnapshotsForShop(shop, deps.prisma),
     listSupplierMappings(shop, deps.supplyChain),
+    listSalesVelocityForShop(shop, deps.supplyChain),
   ]);
-  const mapped = mappings.find(mapping => variants.some(variant => (variant.id || variant.shopifyVariantId) === mapping.variantSnapshotId));
-  if (mapped) return mapped.variantSnapshotId;
-  const velocities = await listSalesVelocityForShop(shop, deps.supplyChain);
-  const withSales = new Set(velocities.filter(row => row.estimatedDailySales > 0).map(row => row.variantSnapshotId));
-  const eligible = variants.filter(variant => !isGiftCardVariant(variant));
-  // Before setup, prefer a stocked SKU with observed sales. Mapping pins the
-  // choice so subsequent order syncs cannot silently switch monitored products.
-  const selected = eligible.find(variant => variant.inventoryQuantity > 0 && withSales.has(variant.id || variant.shopifyVariantId))
-    || eligible.find(variant => withSales.has(variant.id || variant.shopifyVariantId))
-    || eligible.find(variant => variant.inventoryQuantity > 0)
-    || eligible[0];
-  return selected?.id || selected?.shopifyVariantId;
+
+  const mappedIds = new Set(mappings.map((mapping) => mapping.variantSnapshotId));
+  const withSales = new Set(
+    velocities.filter((row) => row.estimatedDailySales > 0).map((row) => row.variantSnapshotId),
+  );
+  const eligible = variants.filter((variant) => !isGiftCardVariant(variant));
+
+  // Prioritize already-mapped SKUs so setup choices remain pinned, then stocked SKUs with observed sales.
+  const ranked = [...eligible].sort((a, b) => {
+    const idA = a.id || a.shopifyVariantId;
+    const idB = b.id || b.shopifyVariantId;
+    const score = (id: string, qty: number) =>
+      (mappedIds.has(id) ? 8 : 0) +
+      (qty > 0 && withSales.has(id) ? 4 : 0) +
+      (withSales.has(id) ? 2 : 0) +
+      (qty > 0 ? 1 : 0);
+    return score(idB, b.inventoryQuantity) - score(idA, a.inventoryQuantity);
+  });
+
+  return ranked.slice(0, entitlements.skuLimit).map((variant) => variant.id || variant.shopifyVariantId);
 }
 
-async function freeSuppliers<T extends { id?: string }>(shop: string, deps: ApiDeps, suppliers: T[]): Promise<T[]> {
-  const variantId = await freeVariantId(shop, deps);
-  const mapping = (await listSupplierMappings(shop, deps.supplyChain)).find(row => row.variantSnapshotId === variantId);
-  const mapped = suppliers.find(supplier => supplier.id === mapping?.supplierId);
-  return mapped ? [mapped] : suppliers.slice(0, 1);
-}
-
-async function freeVariantRows<T extends { variantSnapshotId: string }>(shop: string, deps: ApiDeps, rows: T[]): Promise<T[]> {
-  const id = await freeVariantId(shop, deps);
-  return rows.filter(row => row.variantSnapshotId === id).slice(0, FREE_SKU_LIMIT);
-}
-
-async function requireFreeResourceLimit(
+async function allowedVariantIdsForPlan(
   shop: string,
+  entitlements: Entitlements,
   deps: ApiDeps,
-  resource: string,
-  currentCount: number,
-) {
-  const entitlements = await getEntitlements(shop, deps);
-
-  if (entitlements.plan === "FREE" && currentCount >= FREE_SKU_LIMIT) {
-    throw new ApiError(
-      "pro_required",
-      `Free includes one ${resource}; upgrade to add more`,
-      402,
-    );
+): Promise<Set<string> | null> {
+  const ordered = await allowedVariantOrderForPlan(shop, entitlements, deps);
+  if (ordered === null) {
+    return null;
   }
+  const variants = await listVariantSnapshotsForShop(shop, deps.prisma);
+  const allowed = new Set<string>(ordered);
+  for (const variant of variants) {
+    const key = variant.id || variant.shopifyVariantId;
+    if (allowed.has(key)) {
+      allowed.add(variant.shopifyVariantId);
+    }
+  }
+  return allowed;
+}
+
+async function filterRowsByPlanSkuLimit<T extends { variantSnapshotId: string }>(
+  shop: string,
+  entitlements: Entitlements,
+  deps: ApiDeps,
+  rows: T[],
+): Promise<T[]> {
+  const allowed = await allowedVariantIdsForPlan(shop, entitlements, deps);
+  if (allowed === null) {
+    return rows;
+  }
+  return rows.filter((row) => allowed.has(row.variantSnapshotId)).slice(0, entitlements.skuLimit ?? rows.length);
 }
 
 function isFirstValueRecommendation(recommendation: {
