@@ -63,11 +63,13 @@ type AiCopilotApiResponse = {
 
 export function AiCopilotCard({
   shop,
+  isPaid,
   hasRecommendations,
   fetchJson,
   onStartBilling,
 }: {
   shop: string | null;
+  isPaid: boolean;
   hasRecommendations: boolean;
   fetchJson: <T>(url: string, init?: RequestInit) => Promise<T>;
   onStartBilling: (plan?: "AI_PRO" | "AI_BUSINESS") => void;
@@ -123,6 +125,7 @@ export function AiCopilotCard({
   };
 
   const quotaExhausted = usage !== null && usage.remainingThisMonth <= 0;
+  const canRunWeeklyBrief = usage !== null ? usage.features.weeklyBrief : isPaid;
 
   return (
     <Card>
@@ -162,13 +165,13 @@ export function AiCopilotCard({
               !hasRecommendations ||
               runningFeature !== null ||
               quotaExhausted ||
-              (usage !== null && !usage.features.weeklyBrief)
+              !canRunWeeklyBrief
             }
             onClick={() => runCopilot("weekly")}
           >
             Generate Weekly AI Reorder Brief
           </Button>
-          {usage && (!usage.features.weeklyBrief || quotaExhausted) ? (
+          {!canRunWeeklyBrief || quotaExhausted ? (
             <Button onClick={() => onStartBilling("AI_PRO")}>
               Unlock AI Pro ($9.99/mo)
             </Button>

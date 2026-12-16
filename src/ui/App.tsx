@@ -750,6 +750,7 @@ export default function App() {
         {selectedTab === 3 ? (
           <Recommendations
             shop={shop}
+            isPaid={isPro}
             recommendations={recommendations}
             reorderQueue={reorderQueue}
             products={productsState.snapshots}
@@ -1404,6 +1405,7 @@ function Orders({
 
 function Recommendations({
   shop,
+  isPaid,
   recommendations,
   reorderQueue,
   products,
@@ -1414,6 +1416,7 @@ function Recommendations({
   onStartBilling,
 }: {
   shop: string | null;
+  isPaid: boolean;
   recommendations: Recommendation[];
   reorderQueue: ReorderQueueItem[];
   products: VariantSnapshot[];
@@ -1445,6 +1448,7 @@ function Recommendations({
     <BlockStack gap="400">
       <AiCopilotCard
         shop={shop}
+        isPaid={isPaid}
         hasRecommendations={recommendations.length > 0}
         fetchJson={fetchJson}
         onStartBilling={onStartBilling}
@@ -1670,9 +1674,9 @@ function Settings({
               Subscription
             </Text>
             <Divider />
-            <Text as="p" variant="headingLg">Pro: $29/month</Text>
+            <Text as="p" variant="headingLg">AI Pro: $9.99/mo · AI Business: $29.99/mo</Text>
             <Text as="p" tone="subdued">
-              Unlock unlimited SKUs, inventory risk prediction, China holiday delay detection, and weekly alerts.
+              Free covers up to 50 SKUs &amp; 2 AI checks/month. Upgrade with flat monthly pricing (no GMV tax) for 300+ SKUs, Weekly AI Reorder Briefs, and batch purchase plans.
             </Text>
             <BillingSummary billingState={billingState} onCancel={onCancelBilling} cancelling={isCancellingBilling} />
             <BillingButton
