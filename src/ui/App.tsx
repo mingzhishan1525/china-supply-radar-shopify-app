@@ -22,7 +22,7 @@ import {
 } from "@shopify/polaris";
 import { redirectToShopifyBillingApproval } from "./billingRedirect";
 import { withSessionTokenRetry } from "./sessionRetry";
-import { AiCopilotCard } from "./AiCopilotCard";
+import { AiCopilotCard, type AiCopilotApiResponse } from "./AiCopilotCard";
 import enTranslations from "@shopify/polaris/locales/en.json";
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
@@ -340,6 +340,8 @@ export default function App() {
   const [isSyncingOrders, setIsSyncingOrders] = useState(false);
   const [isStartingBilling, setIsStartingBilling] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [aiResult, setAiResult] = useState<AiCopilotApiResponse | null>(null);
+  const [dismissedPlanBanner, setDismissedPlanBanner] = useState(false);
   const shop = getShopFromUrl();
   const host = getHostFromUrl();
   const demoMode = getDemoModeFromUrl();
@@ -663,9 +665,13 @@ export default function App() {
         },
       ]}
     >
-      {billingState.status === "ready" && !isPro ? (
-        <Banner title="Free plan active: up to 50 SKUs, 5 suppliers, and 2 AI checks/month" tone="info">
-          <p>Sync products and orders, map your Chinese suppliers, and run deterministic reorder + 2027 Chinese New Year risk checks free for up to 50 active SKUs. Upgrade to AI Pro ($9.99/mo, flat pricing with no GMV tax) for 300 SKUs and weekly AI reorder briefs.</p>
+      {billingState.status === "ready" && !isPro && !dismissedPlanBanner ? (
+        <Banner
+          title="Free plan: 50 SKUs, 5 suppliers, 2 AI checks/mo"
+          tone="info"
+          onDismiss={() => setDismissedPlanBanner(true)}
+        >
+          <p>Upgrade to AI Pro ($9.99/mo flat — zero GMV tax) for 300 SKUs, 30 AI checks/mo, and Weekly AI Reorder Briefs.</p>
         </Banner>
       ) : null}
       <Tabs
@@ -692,9 +698,12 @@ export default function App() {
       <Box paddingBlockStart="500">
         {selectedTab === 0 ? (
           <Overview
+            shop={shop}
+            isPaid={isPro}
             productInsights={productInsights}
             productsState={productsState}
             suppliers={suppliers}
+            mappings={mappings}
             recommendations={recommendations}
             salesVelocity={salesVelocity}
             reorderQueue={reorderQueue}
@@ -705,38 +714,41 @@ export default function App() {
             dataError={dataError}
             onSyncOrders={syncOrders}
             onSyncProducts={syncProducts}
+            onOpenSuppliers={() => setSelectedTab(1)}
             onOpenQueue={() => setSelectedTab(3)}
             billingState={billingState}
             isStartingBilling={isStartingBilling}
             onStartBilling={startBilling}
             onCancelBilling={cancelBilling}
             isCancellingBilling={isCancellingBilling}
+            aiResult={aiResult}
+            onAiResult={setAiResult}
           />
         ) : null}
         {selectedTab === 1 ? (
-          <Suppliers
-            shop={shop}
-            suppliers={suppliers}
-            isPro={isPro}
-            onChanged={loadSupplyChainData}
-          />
-        ) : null}
-        {selectedTab === 1 ? (
-          <Card>
-            <BlockStack gap="300">
-              <Text as="h2" variant="headingMd">Map your SKU to a supplier</Text>
-              <Text as="p" tone="subdued">Add a supplier above, choose it below, then sync order history to calculate reorder risk.</Text>
-              <ProductsMappingTable
-                productInsights={productInsights}
-                snapshots={productsState.snapshots}
-                suppliers={suppliers}
-                mappings={mappings}
-                salesVelocity={salesVelocity}
-                shop={shop}
-                onMapped={loadSupplyChainData}
-              />
-            </BlockStack>
-          </Card>
+          <BlockStack gap="400">
+            <Suppliers
+              shop={shop}
+              suppliers={suppliers}
+              isPro={isPro}
+              onChanged={loadSupplyChainData}
+            />
+            <Card>
+              <BlockStack gap="300">
+                <Text as="h2" variant="headingMd">Map your SKU to a supplier</Text>
+                <Text as="p" tone="subdued">Add a supplier above, choose it below, then sync order history to calculate reorder risk.</Text>
+                <ProductsMappingTable
+                  productInsights={productInsights}
+                  snapshots={productsState.snapshots}
+                  suppliers={suppliers}
+                  mappings={mappings}
+                  salesVelocity={salesVelocity}
+                  shop={shop}
+                  onMapped={loadSupplyChainData}
+                />
+              </BlockStack>
+            </Card>
+          </BlockStack>
         ) : null}
         {selectedTab === 2 ? (
           <Orders
@@ -759,6 +771,8 @@ export default function App() {
             isSyncingOrders={isSyncingOrders}
             onSyncOrders={syncOrders}
             onStartBilling={startBilling}
+            aiResult={aiResult}
+            onAiResult={setAiResult}
           />
         ) : null}
         {selectedTab === 4 ? <HolidayCalendar /> : null}
@@ -963,8 +977,8 @@ function OnboardingPage() {
             {[
               "Connect your Shopify store",
               "Analyzing your inventory...",
-              "You are safe for next 300 days",
-              "Unlock advanced predictions for $29/month",
+              "Spot 2027 Chinese New Year stockout risk early",
+              "Free for 50 SKUs · AI Pro $9.99/month (zero GMV tax)",
             ].map((step, index) => (
               <div className={index === 2 ? "onboardingStep onboardingResult" : "onboardingStep"} key={step}>
                 <span>{`Step ${index + 1}`}</span>
@@ -974,7 +988,7 @@ function OnboardingPage() {
           </div>
           <InlineStack gap="300">
             <Button variant="primary" url="/?demoMode=1">Open dashboard</Button>
-            <Button>Start $29/month</Button>
+            <Button url="/landing">View 3-tier pricing</Button>
           </InlineStack>
         </BlockStack>
       </div>
@@ -1080,9 +1094,12 @@ function LegalPage({
 }
 
 function Overview({
+  shop,
+  isPaid,
   productInsights,
   productsState,
   suppliers,
+  mappings,
   recommendations,
   salesVelocity,
   reorderQueue,
@@ -1093,16 +1110,22 @@ function Overview({
   dataError,
   onSyncOrders,
   onSyncProducts,
+  onOpenSuppliers,
   onOpenQueue,
   billingState,
   isStartingBilling,
   onStartBilling,
   onCancelBilling,
   isCancellingBilling,
+  aiResult,
+  onAiResult,
 }: {
+  shop: string | null;
+  isPaid: boolean;
   productInsights: ProductInsight[];
   productsState: ProductsState;
   suppliers: Supplier[];
+  mappings: SupplierMapping[];
   recommendations: Recommendation[];
   salesVelocity: SalesVelocity[];
   reorderQueue: ReorderQueueItem[];
@@ -1113,12 +1136,15 @@ function Overview({
   dataError: string | null;
   onSyncOrders: () => void;
   onSyncProducts: () => void;
+  onOpenSuppliers: () => void;
   onOpenQueue: () => void;
   billingState: BillingState;
   isStartingBilling: boolean;
   onStartBilling: (plan?: "AI_PRO" | "AI_BUSINESS") => void;
   onCancelBilling: () => void;
   isCancellingBilling: boolean;
+  aiResult: AiCopilotApiResponse | null;
+  onAiResult: (next: AiCopilotApiResponse) => void;
 }) {
   const summary = getDashboardSummary(
     productsState,
@@ -1128,16 +1154,7 @@ function Overview({
     ordersSyncResult,
     demoMode,
   );
-  const upcomingStockouts = getUpcomingStockouts(recommendations, productsState.snapshots);
   const holidayImpact = getNextHolidayImpact(new Date());
-  const readiness = getDemoReadiness({
-    productsState,
-    ordersSyncResult,
-    salesVelocity,
-    recommendations,
-    reorderQueue,
-    holidayImpact,
-  });
   const decision = getInventoryDecision(
     productsState,
     summary,
@@ -1157,6 +1174,9 @@ function Overview({
     demoMode,
   );
   const skuCards = getSkuCards(productInsights, recommendations, productsState.snapshots);
+  const hasSyncedOrders = Boolean(ordersSyncResult) || salesVelocity.length > 0 || recommendations.length > 0;
+  const hasMappedSupplier = suppliers.length > 0 && mappings.length > 0;
+  const setupComplete = productsState.snapshots.length > 0 && hasSyncedOrders && hasMappedSupplier;
 
   return (
     <Layout>
@@ -1167,10 +1187,74 @@ function Overview({
           onSyncProducts={onSyncProducts}
         />
       </Layout.Section>
+      {!demoMode && !setupComplete ? (
+        <Layout.Section>
+          <Card>
+            <BlockStack gap="300">
+              <InlineStack align="space-between" blockAlign="center" wrap>
+                <Text as="h2" variant="headingMd">Quick Start (60-second setup)</Text>
+                <Badge tone="info">
+                  {`${Number(productsState.snapshots.length > 0 && hasSyncedOrders) + Number(hasMappedSupplier) + Number(Boolean(aiResult))} / 3 done`}
+                </Badge>
+              </InlineStack>
+              <InlineGrid columns={{ xs: 1, md: 3 }} gap="300">
+                <Card>
+                  <BlockStack gap="200">
+                    <InlineStack align="space-between" blockAlign="center">
+                      <Text as="h3" variant="headingSm">1. Sync Shopify data</Text>
+                      <Badge tone={productsState.snapshots.length > 0 && hasSyncedOrders ? "success" : "attention"}>
+                        {productsState.snapshots.length > 0 && hasSyncedOrders ? "Done" : "Next"}
+                      </Badge>
+                    </InlineStack>
+                    <Text as="p" variant="bodySm" tone="subdued">
+                      Pull inventory and 30-day order velocity.
+                    </Text>
+                    <Button size="slim" onClick={onSyncOrders} loading={isSyncingOrders}>
+                      Sync Order History
+                    </Button>
+                  </BlockStack>
+                </Card>
+                <Card>
+                  <BlockStack gap="200">
+                    <InlineStack align="space-between" blockAlign="center">
+                      <Text as="h3" variant="headingSm">2. Map a China supplier</Text>
+                      <Badge tone={hasMappedSupplier ? "success" : "attention"}>
+                        {hasMappedSupplier ? "Done" : "Next"}
+                      </Badge>
+                    </InlineStack>
+                    <Text as="p" variant="bodySm" tone="subdued">
+                      Set factory lead time for accurate reorder dates.
+                    </Text>
+                    <Button size="slim" onClick={onOpenSuppliers}>
+                      Open Suppliers
+                    </Button>
+                  </BlockStack>
+                </Card>
+                <Card>
+                  <BlockStack gap="200">
+                    <InlineStack align="space-between" blockAlign="center">
+                      <Text as="h3" variant="headingSm">3. Run AI CNY check</Text>
+                      <Badge tone={aiResult ? "success" : "info"}>
+                        {aiResult ? "Done" : "Free"}
+                      </Badge>
+                    </InlineStack>
+                    <Text as="p" variant="bodySm" tone="subdued">
+                      Spot 2027 Chinese New Year stockout risk below.
+                    </Text>
+                    <Button size="slim" onClick={onOpenQueue}>
+                      View full risk queue
+                    </Button>
+                  </BlockStack>
+                </Card>
+              </InlineGrid>
+            </BlockStack>
+          </Card>
+        </Layout.Section>
+      ) : null}
       <Layout.Section>
         <Card>
           <BlockStack gap="300">
-            <InlineStack align="space-between" blockAlign="start" gap="400">
+            <InlineStack align="space-between" blockAlign="start" gap="400" wrap>
               <BlockStack gap="200">
                 <Text as="p" variant="headingSm" tone="subdued">Inventory Status</Text>
                 <InlineStack gap="300" blockAlign="center">
@@ -1194,6 +1278,17 @@ function Overview({
             <MetricCard key={metric.label} label={metric.label} value={metric.value} tone={metric.tone} />
           ))}
         </InlineGrid>
+      </Layout.Section>
+      <Layout.Section>
+        <AiCopilotCard
+          shop={shop}
+          isPaid={isPaid}
+          hasRecommendations={recommendations.length > 0}
+          fetchJson={fetchJson}
+          onStartBilling={onStartBilling}
+          externalResult={aiResult}
+          onResultChange={onAiResult}
+        />
       </Layout.Section>
       <Layout.Section>
         <Card>
@@ -1414,6 +1509,8 @@ function Recommendations({
   isSyncingOrders,
   onSyncOrders,
   onStartBilling,
+  aiResult,
+  onAiResult,
 }: {
   shop: string | null;
   isPaid: boolean;
@@ -1425,6 +1522,8 @@ function Recommendations({
   isSyncingOrders: boolean;
   onSyncOrders: () => void;
   onStartBilling: (plan?: "AI_PRO" | "AI_BUSINESS") => void;
+  aiResult: AiCopilotApiResponse | null;
+  onAiResult: (next: AiCopilotApiResponse) => void;
 }) {
   if (recommendations.length === 0) {
     return (
@@ -1452,10 +1551,15 @@ function Recommendations({
         hasRecommendations={recommendations.length > 0}
         fetchJson={fetchJson}
         onStartBilling={onStartBilling}
+        externalResult={aiResult}
+        onResultChange={onAiResult}
       />
       <Card>
         <BlockStack gap="400">
-          <Text as="h2" variant="headingMd">Recommended Reorder Timing</Text>
+          <InlineStack align="space-between" blockAlign="center" wrap>
+            <Text as="h2" variant="headingMd">Recommended Reorder Timing</Text>
+            <Text as="p" variant="bodySm" tone="subdued">Sorted by highest stockout risk first</Text>
+          </InlineStack>
           <RecommendationTable
             productInsights={productInsights}
             recommendations={recommendations}
@@ -1464,12 +1568,14 @@ function Recommendations({
           />
         </BlockStack>
       </Card>
-      <Card>
-        <BlockStack gap="400">
-          <Text as="h2" variant="headingMd">Reorder Queue</Text>
-          <ReorderQueueTable items={reorderQueue} hasSalesVelocity={true} />
-        </BlockStack>
-      </Card>
+      {reorderQueue.length > 0 ? (
+        <Card>
+          <BlockStack gap="400">
+            <Text as="h2" variant="headingMd">Priority Reorder Queue</Text>
+            <ReorderQueueTable items={reorderQueue} hasSalesVelocity={true} />
+          </BlockStack>
+        </Card>
+      ) : null}
     </BlockStack>
   );
 }
@@ -1562,48 +1668,122 @@ function Suppliers({
       ) : null}
       <InlineGrid columns={{ xs: 1, md: 2 }} gap="400">
       {suppliers.map((supplier) => (
-        <Card key={supplier.id}>
-          <BlockStack gap="300">
-            <InlineStack align="space-between">
-              <Text as="h2" variant="headingMd">
-                {supplier.name}
-              </Text>
-              <Badge tone={supplier.riskLevel === "unknown" ? "info" : "warning"}>{`${supplier.riskLevel} risk`}</Badge>
-            </InlineStack>
-            <List>
-              <List.Item>Lead time: {supplier.leadTimeDays} days</List.Item>
-              <List.Item>City: {supplier.city || "Unknown"}</List.Item>
-              <List.Item>Contact: {supplier.contactEmail || supplier.contactName || "Not set"}</List.Item>
-              <List.Item>Notes: {supplier.notes || "None"}</List.Item>
-            </List>
-            <InlineStack gap="200">
-              <Button onClick={() => updateSupplier(shop, supplier, { leadTimeDays: supplier.leadTimeDays + 1 }, onChanged)}>+1 lead day</Button>
-              <Button tone="critical" onClick={() => deleteSupplier(shop, supplier.id, onChanged)}>Delete</Button>
-            </InlineStack>
-          </BlockStack>
-        </Card>
+        <SupplierCard
+          key={supplier.id}
+          shop={shop}
+          supplier={supplier}
+          onChanged={onChanged}
+        />
       ))}
       </InlineGrid>
     </BlockStack>
   );
 }
 
+function SupplierCard({
+  shop,
+  supplier,
+  onChanged,
+}: {
+  shop: string | null;
+  supplier: Supplier;
+  onChanged: () => void;
+}) {
+  const [leadTimeInput, setLeadTimeInput] = useState(String(supplier.leadTimeDays));
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    setLeadTimeInput(String(supplier.leadTimeDays));
+  }, [supplier.leadTimeDays]);
+
+  const parsedDays = Number.parseInt(leadTimeInput, 10);
+  const canSave = Number.isFinite(parsedDays) && parsedDays > 0 && parsedDays !== supplier.leadTimeDays;
+
+  const saveLeadTime = async () => {
+    if (!canSave) return;
+    setIsSaving(true);
+    try {
+      await updateSupplier(shop, supplier, { leadTimeDays: parsedDays }, onChanged);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <Card>
+      <BlockStack gap="300">
+        <InlineStack align="space-between" blockAlign="center">
+          <Text as="h2" variant="headingMd">
+            {supplier.name}
+          </Text>
+          <Badge tone={supplier.riskLevel === "unknown" ? "info" : "warning"}>
+            {`${formatRiskLevel(supplier.riskLevel)} risk`}
+          </Badge>
+        </InlineStack>
+        <List>
+          <List.Item>Lead time: {supplier.leadTimeDays} days</List.Item>
+          <List.Item>City: {supplier.city || "Unknown"}</List.Item>
+          <List.Item>Contact: {supplier.contactEmail || supplier.contactName || "Not set"}</List.Item>
+          <List.Item>Notes: {supplier.notes || "None"}</List.Item>
+        </List>
+        <InlineStack gap="200" blockAlign="end" wrap>
+          <div style={{ width: "120px" }}>
+            <TextField
+              label="Lead time (days)"
+              type="number"
+              min={1}
+              value={leadTimeInput}
+              onChange={setLeadTimeInput}
+              autoComplete="off"
+            />
+          </div>
+          <Button onClick={() => void saveLeadTime()} loading={isSaving} disabled={!canSave || isSaving}>
+            Save lead time
+          </Button>
+          <Button tone="critical" onClick={() => void deleteSupplier(shop, supplier.id, onChanged)}>
+            Delete
+          </Button>
+        </InlineStack>
+      </BlockStack>
+    </Card>
+  );
+}
+
 function HolidayCalendar() {
+  const now = new Date();
+  const upcomingHolidays = chinaHolidays
+    .filter((holiday) => new Date(holiday.endsOn) >= now)
+    .sort((left, right) => new Date(left.startsOn).getTime() - new Date(right.startsOn).getTime());
+  const rowsToShow = upcomingHolidays.length > 0 ? upcomingHolidays : chinaHolidays;
+
   return (
     <Card>
       <BlockStack gap="400">
-        <Text as="h2" variant="headingMd">
-          China Holiday Risk Windows
-        </Text>
+        <InlineStack align="space-between" blockAlign="center" wrap>
+          <Text as="h2" variant="headingMd">
+            Upcoming China Factory Holiday Risk Windows
+          </Text>
+          <Text as="p" variant="bodySm" tone="subdued">
+            Plan purchase orders ahead of factory closures and port congestion
+          </Text>
+        </InlineStack>
         <DataTable
-          columnContentTypes={["text", "text", "text", "text"]}
-          headings={["Holiday", "Starts", "Ends", "Order before lead time"]}
-          rows={sampleHolidays.map((holiday) => [
-            holiday.name,
-            formatDate(holiday.startsOn),
-            formatDate(holiday.endsOn),
-            `${holiday.riskLeadTimeDays} days before holiday`,
-          ])}
+          columnContentTypes={["text", "text", "text", "text", "text"]}
+          headings={["Holiday", "Factory Window", "Countdown", "Order Before", "Recommended Buffer"]}
+          rows={rowsToShow.map((holiday) => {
+            const startsOn = new Date(holiday.startsOn);
+            const daysAway = Math.max(0, Math.ceil((startsOn.getTime() - now.getTime()) / dayMs));
+            const orderBefore = addDays(startsOn, -holiday.riskLeadTimeDays);
+            return [
+              holiday.name,
+              `${formatDate(holiday.startsOn)} – ${formatDate(holiday.endsOn)}`,
+              <Badge key={`${holiday.name}-countdown`} tone={daysAway <= 60 ? "critical" : daysAway <= 120 ? "warning" : "info"}>
+                {daysAway === 0 ? "In progress" : `${daysAway} days away`}
+              </Badge>,
+              formatDate(orderBefore.toISOString()),
+              `${holiday.riskLeadTimeDays} days before`,
+            ];
+          })}
         />
       </BlockStack>
     </Card>
@@ -1791,33 +1971,57 @@ function RecommendationTable({
   if (recommendations?.length && products?.length) {
     const productById = new Map(products.map((product) => [product.id, product]));
     const supplierById = new Map(suppliers?.map((supplier) => [supplier.id, supplier]) || []);
+    const sortedRecommendations = [...recommendations].sort((left, right) => {
+      const severityDiff = riskSeverityRank(left.riskLevel) - riskSeverityRank(right.riskLevel);
+      if (severityDiff !== 0) return severityDiff;
+      const leftDays = left.inventoryCoverDays ?? Number.MAX_SAFE_INTEGER;
+      const rightDays = right.inventoryCoverDays ?? Number.MAX_SAFE_INTEGER;
+      return leftDays - rightDays;
+    });
 
     return (
       <DataTable
-        columnContentTypes={["text", "text", "numeric", "numeric", "text", "text", "text"]}
+        columnContentTypes={["text", "text", "text", "text", "text"]}
         headings={[
           "Product",
-          "Sales velocity",
-          "Cover days",
-          "Stockout before holiday",
-          "Latest reorder date",
+          "Velocity & Cover",
+          "Latest Reorder",
           "Risk",
-          "Reason",
+          "Next Step",
         ]}
-        rows={recommendations.map((item) => {
+        rows={sortedRecommendations.map((item) => {
           const product = productById.get(item.variantSnapshotId);
           const supplier = item.supplierId ? supplierById.get(item.supplierId) : undefined;
+          const productLabel = product
+            ? product.title && product.title !== "Default Title"
+              ? `${product.productTitle} — ${product.title}`
+              : product.productTitle
+            : "Product";
+          const velocityLabel =
+            item.estimatedDailySales === null
+              ? "No recent orders"
+              : `${item.estimatedDailySales.toFixed(2)}/day`;
+          const coverLabel =
+            item.inventoryCoverDays === null
+              ? `${item.currentInventory} in stock`
+              : `${item.inventoryCoverDays}d cover (${item.currentInventory} left)`;
 
           return [
-            product ? `${product.productTitle} / ${product.title}` : "Product",
-            item.estimatedDailySales === null ? "Needs sales data" : `${item.estimatedDailySales.toFixed(2)} units/day`,
-            item.inventoryCoverDays === null ? "Pending" : `${item.inventoryCoverDays} days`,
-            item.stockoutDate ? formatDate(item.stockoutDate) : "Pending",
-            item.latestReorderDate ? formatDate(item.latestReorderDate) : "Pending",
+            <BlockStack key={`${item.id}-prod`} gap="050">
+              <Text as="span" fontWeight="semibold">{productLabel}</Text>
+              {product?.sku ? (
+                <Text as="span" variant="bodySm" tone="subdued">{`SKU: ${product.sku}`}</Text>
+              ) : null}
+            </BlockStack>,
+            <BlockStack key={`${item.id}-vel`} gap="050">
+              <Text as="span">{velocityLabel}</Text>
+              <Text as="span" variant="bodySm" tone="subdued">{coverLabel}</Text>
+            </BlockStack>,
+            item.latestReorderDate ? formatDate(item.latestReorderDate) : "—",
             <Badge key={item.id} tone={recommendationTone(item.riskLevel)}>
-              {item.riskLevel}
+              {formatRiskLevel(item.riskLevel)}
             </Badge>,
-            supplier ? `${item.reason} (${supplier.name})` : item.reason,
+            formatRecommendationReason(item.reason, supplier?.name),
           ];
         })}
       />
@@ -2256,30 +2460,47 @@ function getSkuCards(
   const productsById = new Map(products.map((product) => [product.id, product]));
 
   if (recommendations.length) {
-    return recommendations.slice(0, 8).map((item) => {
-      const product = productsById.get(item.variantSnapshotId);
-      const name = product ? `${product.productTitle} / ${product.title}` : "Product";
+    return [...recommendations]
+      .sort((left, right) => {
+        const severityDiff = riskSeverityRank(left.riskLevel) - riskSeverityRank(right.riskLevel);
+        if (severityDiff !== 0) return severityDiff;
+        const leftDays = left.inventoryCoverDays ?? Number.MAX_SAFE_INTEGER;
+        const rightDays = right.inventoryCoverDays ?? Number.MAX_SAFE_INTEGER;
+        return leftDays - rightDays;
+      })
+      .slice(0, 8)
+      .map((item) => {
+        const product = productsById.get(item.variantSnapshotId);
+        const name = product
+          ? product.title && product.title !== "Default Title"
+            ? `${product.productTitle} — ${product.title}`
+            : product.productTitle
+          : "Product";
 
-      return {
-        id: item.id,
-        productName: name,
-        stock: item.currentInventory,
-        coverageDays: item.inventoryCoverDays === null ? "Pending" : item.inventoryCoverDays.toString(),
-        riskLevel: normalizeRiskLabel(item.riskLevel),
-        tone: recommendationTone(item.riskLevel),
-      };
-    });
+        return {
+          id: item.id,
+          productName: name,
+          stock: item.currentInventory,
+          coverageDays: item.inventoryCoverDays === null ? "—" : `${item.inventoryCoverDays}d`,
+          riskLevel: formatRiskLevel(item.riskLevel),
+          tone: recommendationTone(item.riskLevel),
+        };
+      });
   }
 
   return productInsights.slice(0, 8).map((item) => {
     const recommendation = recommendationByVariant.get(item.shopifyVariantId);
+    const name =
+      item.variantTitle && item.variantTitle !== "Default Title"
+        ? `${item.productTitle} — ${item.variantTitle}`
+        : item.productTitle;
 
     return {
       id: item.shopifyVariantId,
-      productName: `${item.productTitle} / ${item.variantTitle}`,
+      productName: name,
       stock: item.inventoryQuantity,
-      coverageDays: recommendation?.inventoryCoverDays ? recommendation.inventoryCoverDays.toString() : "Pending",
-      riskLevel: recommendation ? normalizeRiskLabel(recommendation.riskLevel) : normalizeRiskLabel(item.riskLabel),
+      coverageDays: recommendation?.inventoryCoverDays ? `${recommendation.inventoryCoverDays}d` : "—",
+      riskLevel: recommendation ? formatRiskLevel(recommendation.riskLevel) : formatRiskLevel(item.riskLabel),
       tone: recommendation ? recommendationTone(recommendation.riskLevel) : item.riskTone,
     };
   });
@@ -2419,7 +2640,7 @@ function UpcomingStockoutTable({ items }: { items: UpcomingStockoutItem[] }) {
         item.estimatedDailySales.toFixed(2),
         item.inventoryCoverDays,
         <Badge key={item.sku} tone={recommendationTone(item.riskLevel)}>
-          {item.riskLevel}
+          {formatRiskLevel(item.riskLevel)}
         </Badge>,
       ])}
     />
@@ -2455,7 +2676,7 @@ function ReorderQueueTable({
         item.inventoryCoverDays,
         formatDate(item.recommendedReorderDate),
         <Badge key={`${item.productTitle}-${item.variantTitle}`} tone={recommendationTone(item.riskLevel)}>
-          {item.riskLevel}
+          {formatRiskLevel(item.riskLevel)}
         </Badge>,
       ])}
     />
@@ -2509,6 +2730,71 @@ function recommendationTone(riskLevel: string) {
   }
 
   return "success";
+}
+
+function riskSeverityRank(riskLevel: string): number {
+  switch (riskLevel) {
+    case "out_of_stock":
+      return 0;
+    case "critical":
+      return 1;
+    case "high":
+      return 2;
+    case "medium":
+      return 3;
+    case "low":
+      return 4;
+    default:
+      return 5;
+  }
+}
+
+function formatRiskLevel(riskLevel: string): string {
+  switch (riskLevel) {
+    case "out_of_stock":
+      return "Out of stock";
+    case "critical":
+      return "Critical";
+    case "high":
+      return "High";
+    case "medium":
+      return "Medium";
+    case "low":
+      return "Low";
+    case "pending_sales_velocity":
+      return "Needs orders";
+    case "pending_supplier_mapping":
+      return "Needs supplier";
+    case "pending":
+      return "Pending";
+    default: {
+      const cleaned = riskLevel.replace(/_/g, " ").trim();
+      return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : "Unknown";
+    }
+  }
+}
+
+function formatRecommendationReason(reason: string, supplierName?: string): string {
+  const base = (() => {
+    switch (reason) {
+      case "out_of_stock":
+        return "0 units on hand — restock immediately";
+      case "needs_sales_velocity":
+        return "Sync 30-day orders to compute daily velocity";
+      case "needs_supplier_mapping":
+        return "Map a China supplier to set lead time";
+      case "holiday_window_risk":
+        return "Reorder overlaps upcoming China factory holiday";
+      case "low_stock_cover":
+        return "Stock cover is shorter than factory lead time";
+      default: {
+        const cleaned = reason.replace(/_/g, " ").trim();
+        return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : "Review stock levels";
+      }
+    }
+  })();
+
+  return supplierName ? `${base} (${supplierName})` : base;
 }
 
 function getLastVelocitySyncTime(
