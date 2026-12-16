@@ -27,6 +27,7 @@ export type AimarchCompletionResult = {
   estimatedCostUsd: number;
   latencyMs: number;
   requestId: string | null;
+  finishReason?: string | null;
 };
 
 export class AimarchGatewayError extends Error {
@@ -47,6 +48,7 @@ type OpenAiChatResponse = {
   id?: string;
   model?: string;
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?: string | null;
     };
@@ -107,7 +109,7 @@ export async function callAimarchChatCompletion(
         model: targetModel,
         messages: request.messages,
         temperature: request.temperature ?? 0.2,
-        max_tokens: Math.min(request.maxTokens ?? 900, 1400),
+        max_tokens: Math.min(request.maxTokens ?? 1800, 2500),
         stream: false,
         response_format: { type: "json_object" },
       }),
@@ -170,6 +172,7 @@ export async function callAimarchChatCompletion(
     estimatedCostUsd: estimateCostUsd(promptTokens, completionTokens),
     latencyMs,
     requestId: payload.id ?? null,
+    finishReason: payload.choices?.[0]?.finish_reason ?? null,
   };
 }
 

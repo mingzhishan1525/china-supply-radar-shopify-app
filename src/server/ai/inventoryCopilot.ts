@@ -205,7 +205,7 @@ export async function runAiInventoryCopilot(
   try {
     completion = await runner(clientConfig, {
       messages,
-      maxTokens: feature === "weekly_brief" ? 1400 : 1200,
+      maxTokens: feature === "weekly_brief" ? 2200 : 1800,
       temperature: 0.2,
     });
   } catch (error) {
@@ -236,7 +236,15 @@ export async function runAiInventoryCopilot(
   let parsed: AiInventoryAnalysis;
   try {
     parsed = parseAndValidateAnalysis(completion.content);
-  } catch {
+  } catch (parseErr) {
+    console.warn("[ai-copilot] invalid_ai_json", {
+      feature,
+      model: completion.model,
+      finishReason: completion.finishReason ?? null,
+      contentLen: completion.content.length,
+      completionTokens: completion.completionTokens,
+      reason: parseErr instanceof Error ? parseErr.message : "parse_failed",
+    });
     await deps.aiUsageStore.recordUsage({
       shop,
       feature,
@@ -313,9 +321,9 @@ function buildCopilotMessages(
     "STRICT RULES:",
     "1. Never invent, alter, or contradict the deterministic inventory, daily sales, coverage days, or reorder dates provided in JSON.",
     "2. Focus on actionable prioritization, China factory lead-time & Chinese New Year shutdown buffers, and MOQ/cash-flow trade-offs.",
-    "3. Return ONLY a single compact JSON object matching this exact schema (all string fields must be plain strings, never nested objects):",
+    "3. Return ONLY a single compact valid JSON object matching this exact schema (all string fields must be plain strings, never nested objects):",
     '{"headline":"string","executiveSummary":"string","chinaHolidayAlert":"string","priorityActions":[{"skuRef":"string","urgency":"critical|high|medium|low","action":"string","rationale":"string","suggestedOrderWindow":"string"}],"purchasePlanNotes":["string"],"disclaimer":"string"}',
-    "4. Keep values concise so the JSON always completes cleanly.",
+    "4. Include at most 5 highest-priority SKUs in priorityActions and at most 4 concise bullets in purchasePlanNotes. Keep every string brief (under 180 chars) so the JSON always terminates cleanly.",
   ].join("\n");
 
   const userPrompt = `${modeGuidance}\n\nDeterministic Store Inventory Snapshot (PII-free):\n${JSON.stringify(context)}`;
@@ -332,7 +340,10 @@ export function parseAndValidateAnalysis(raw: string): AiInventoryAnalysis {
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
     .replace(/\s*```$/, "");
-  const data = JSON.parse(cleaned) as Record<string, unknown>;
+  const jsonStart = cleaned.indexOf("{");
+  const jsonEnd = cleaned.lastIndexOf("}");
+  const jsonSlice = jsonStart !== -1 && jsonEnd > jsonStart ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
+  const data = JSON.parse(jsonSlice) as Record<string, unknown>;
 
   const chinaHolidayAlert =
     typeof data.chinaHolidayAlert === "string"
