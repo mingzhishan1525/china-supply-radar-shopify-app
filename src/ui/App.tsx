@@ -2550,20 +2550,35 @@ function formatDateTime(date: string) {
 }
 
 async function fetchJson<TData = unknown>(url: string, init?: RequestInit): Promise<TData> {
-  const headers = new Headers(init?.headers);
-  headers.set("Content-Type", "application/json");
+  const baseHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, key) => {
+      baseHeaders[key] = value;
+    });
+  }
 
+  let sentAuthHeader = false;
   const response = await withSessionTokenRetry(async () => {
     const sessionToken = await getShopifySessionToken(url);
     if (!sessionToken && getHostFromUrl() && !getDemoModeFromUrl()) {
       throw new Error("Unable to verify your Shopify session. Reload the app and try again.");
     }
+    // Pass a plain object (never a Headers instance) so Shopify App Bridge's
+    // wrapped window.fetch cannot drop enumerable headers, and mirror the JWT
+    // in X-Shopify-Session-Token in case App Bridge overwrites Authorization.
+    const requestHeaders: Record<string, string> = { ...baseHeaders };
     if (sessionToken) {
-      headers.set("Authorization", `Bearer ${sessionToken}`);
+      requestHeaders["Authorization"] = `Bearer ${sessionToken}`;
+      requestHeaders["X-Shopify-Session-Token"] = sessionToken;
+      sentAuthHeader = true;
     } else {
-      headers.delete("Authorization");
+      delete requestHeaders["Authorization"];
+      delete requestHeaders["X-Shopify-Session-Token"];
+      sentAuthHeader = false;
     }
-    return fetch(url, { ...init, headers });
+    return fetch(url, { ...init, headers: requestHeaders });
   });
 
   if (!response.ok) {
@@ -2571,7 +2586,7 @@ async function fetchJson<TData = unknown>(url: string, init?: RequestInit): Prom
       console.warn("[Shopify API auth failure]", {
         url,
         status: response.status,
-        hasAuthorizationHeader: headers.has("Authorization"),
+        hasAuthorizationHeader: sentAuthHeader,
         host: getHostFromUrl(),
         shop: getShopFromUrl(),
       });

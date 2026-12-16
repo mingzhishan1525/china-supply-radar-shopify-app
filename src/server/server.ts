@@ -145,7 +145,11 @@ const server = createServer(async (request, response) => {
           supplyChain: supplyChainStore,
           aiUsageStore,
           config,
-          authorizationHeader: request.headers.authorization || null,
+          authorizationHeader:
+            request.headers.authorization ||
+            (typeof request.headers["x-shopify-session-token"] === "string"
+              ? `Bearer ${request.headers["x-shopify-session-token"]}`
+              : null),
           billingStatusResolver: (shop, authenticatedStore) => getBillingStatusForShop(shop, authenticatedStore),
         },
         body,
