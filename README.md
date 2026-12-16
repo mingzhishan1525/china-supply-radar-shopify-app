@@ -1,4 +1,34 @@
-# China Supply Radar Shopify App
+# China Supply Radar — Shopify Inventory Risk & 2027 CNY Reorder Planner
+
+**Free forever for up to 50 active Shopify SKUs · Flat monthly pricing with zero GMV tax · Built for Shopify merchants sourcing from China.**
+
+- **Shopify App Store**: https://apps.shopify.com/china-supply-radar
+- **Official Website & Free Calculators**: https://chinasupplyradar.com/
+- **Pricing (Flat USD, Zero GMV Tax)**: https://chinasupplyradar.com/pricing/
+- **Post-Stocky Guide**: https://chinasupplyradar.com/stocky-alternative/
+- **2027 Chinese New Year (Feb 6) Cutoff Checklist**: https://chinasupplyradar.com/chinese-new-year-2027-shopify-inventory-checklist/
+- **Companion Chrome Extension**: https://chromewebstore.google.com/detail/china-supply-radar/ilkmanjaigbnbnicnoobffekdcdfmlkg
+
+## Why China Supply Radar?
+
+After Shopify sunsetted Stocky on August 31, 2026, lean ecommerce brands (10–500 SKUs) sourcing from China were caught between exporting CSVs into ChatGPT every Sunday and paying $49–$249+/month GMV-tiered enterprise forecasting apps.
+
+China Supply Radar pairs **deterministic inventory math** (live Shopify products, Available inventory, 30-day sales velocity, supplier lead times, and built-in **2027 Chinese New Year Feb 6–20** shutdown windows) with an optional **PII-free AI Supply Chain Copilot** that ranks urgent SKUs and drafts copy-ready weekly reorder briefs.
+
+| Plan | Price (Shopify Billing) | Included |
+| :--- | :--- | :--- |
+| **Free** | **$0 / month** (free forever) | Up to 50 active SKUs, 5 Chinese suppliers, deterministic reorder & 2027 CNY alerts, 2 AI risk checks/month |
+| **AI Pro** | **$9.99 / month** (flat, zero GMV tax) | Up to 300 active SKUs, unlimited suppliers, 30 AI risk checks/month, Weekly AI Reorder Brief, Chrome Extension Pro |
+| **AI Business** | **$29.99 / month** (flat, zero GMV tax) | Unlimited SKUs & suppliers, 150 AI analyses/month, batch SKU purchase plan & MOQ guidance, Chrome Extension Pro |
+
+### Privacy & Architecture Guarantees
+- **Read-only Shopify store scopes**: Never modifies orders, checkout, or storefront themes.
+- **Zero customer PII in AI calls**: Customer data, shop domains, and supplier contact emails/phones are stripped server-side before any AI inference; deterministic code locks all stock numbers.
+- **Encrypted OAuth & GDPR compliance**: AES-256-GCM token encryption and full store data deletion on uninstall or `shop/redact`.
+
+---
+
+## Technical Architecture & Bridge Notes
 
 ## Chrome Extension entitlement bridge
 
