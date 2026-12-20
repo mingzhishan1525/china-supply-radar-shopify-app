@@ -1,3 +1,4 @@
+import { documentHeaders } from "../security/documentHeaders.ts";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { it } from "node:test";
@@ -99,4 +100,39 @@ it("tracks one managed install under concurrency and does not count token recove
     assert.equal(events.length,1);
     assert.equal((await store.load(shop))!.installedAt,results[0].session.installedAt);
   } finally { globalThis.fetch = original; }
+});
+
+const policy = (query: URLSearchParams) => documentHeaders(query, config)["Content-Security-Policy"];
+const denied = "frame-ancestors 'none';";
+
+it("isolates signed Shopify HTML launches and prevents shared caching", () => {
+  for (const name of [shop, "second-fixture.myshopify.com"]) {
+    const query = new URLSearchParams({ embedded: "1", shop: name, timestamp: String(Math.floor(Date.now()/1000)) });
+    query.set("hmac", createHmac("sha256", config.apiSecret).update(query.toString()).digest("hex"));
+    assert.equal(policy(query), `frame-ancestors https://${name} https://admin.shopify.com;`);
+    assert.equal(documentHeaders(query, config)["Cache-Control"], "private, no-store");
+    query.set("shop", "other.myshopify.com");
+    assert.equal(policy(query), "frame-ancestors https://admin.shopify.com;");
+  }
+});
+
+it("only adds the ID token's own shop to the ancestor list", () => {
+  const query = new URLSearchParams({ shop, id_token: header().slice(7) });
+  assert.equal(policy(query), `frame-ancestors https://${shop} https://admin.shopify.com;`);
+  query.set("shop", "other.myshopify.com");
+  assert.equal(policy(query), denied);
+  assert.equal(policy(new URLSearchParams({ shop, id_token: header({ exp: 1 }).slice(7) })), denied);
+});
+
+it("defaults to no framing without shop context, even with a host or ambiguous launch", () => {
+  assert.equal(policy(new URLSearchParams({ host: "admin.shopify.com" })), denied);
+  assert.equal(policy(new URLSearchParams({ shop })), denied);
+  for (const invalid of ["", "bad-.myshopify.com", "bad.example", "a.b.myshopify.com", "a.myshopify.com:443"]) {
+    assert.equal(policy(new URLSearchParams({ shop: invalid, embedded: "1" })), denied);
+  }
+  for (const key of ["shop", "id_token", "hmac", "embedded"]) {
+    const query = new URLSearchParams({ shop, id_token: header().slice(7), embedded: "1", hmac: "invalid" });
+    query.append(key, "duplicate");
+    assert.equal(policy(query), denied);
+  }
 });

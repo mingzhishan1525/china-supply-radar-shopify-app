@@ -1,3 +1,4 @@
+import { documentHeaders } from "../security/documentHeaders.ts";
 import { bindGrowthStore } from "./growthTracking.ts";
 import { expireEvents, webIntake } from "./growthIntake.ts";
 import {tick,pilot} from "./coreSync.ts";
@@ -190,7 +191,12 @@ const server = createServer(async (request, response) => {
       const staticResponse = await readStaticAsset(requestUrl.pathname);
 
       if (staticResponse) {
-        response.writeHead(staticResponse.status, { "Content-Type": staticResponse.contentType });
+        response.writeHead(staticResponse.status, {
+          "Content-Type": staticResponse.contentType,
+          ...(staticResponse.contentType.startsWith("text/html")
+            ? documentHeaders(requestUrl.searchParams, config)
+            : {}),
+        });
 
         if (request.method === "HEAD") {
           response.end();
