@@ -25,7 +25,7 @@ import { withSessionTokenRetry } from "./sessionRetry";
 import { AiCopilotCard, type AiCopilotApiResponse } from "./AiCopilotCard";
 import enTranslations from "@shopify/polaris/locales/en.json";
 import type { ReactNode } from "react";
-import {CoreTools} from "./CoreTools";
+import {CoreTools,RateComparison} from "./CoreTools";
 import { useEffect, useMemo, useState } from "react";
 import {
   calculateReorderRecommendation,
@@ -388,7 +388,7 @@ export default function App() {
         setSuppliers(suppliersPayload.suppliers);
         setMappings(mappingsPayload.mappings);
         setRecommendations(recommendationsPayload.recommendations);
-        setSalesVelocity(velocityPayload.salesVelocity);
+        setSalesVelocity(status.enabled?velocityPayload.salesVelocity.filter(v=>v.windowDays===30):velocityPayload.salesVelocity);
         setReorderQueue(queuePayload.queue);
         setDataError(null);
       })
@@ -783,6 +783,7 @@ export default function App() {
         {sync?.enabled&&[2,3].includes(selectedTab)&&<Box paddingBlockEnd="400"><Card><BlockStack gap="200">
           <Text as="h2" variant="headingMd">How the estimate was made</Text>
           <p>Net units ÷ 30 calendar days. In-stock estimates require matched sales and observed durations. They do not measure latent demand. Dates use the saved snapshot, production time, logistics and safety buffer.</p>
+          {!stale&&shop&&sync.asOf&&<RateComparison key={sync.asOf} products={productsState.snapshots} asOf={sync.asOf} submit={data=>fetchJson(`/api/core/observed?shop=${encodeURIComponent(shop)}`,{method:"POST",body:JSON.stringify(data)})}/>}
           <div className="csr-scroll"><table><thead><tr><th>SKU</th><th>Rate / day</th><th>In-stock time coverage</th><th>Confidence · Reason</th><th>Completion / arrival / order by</th></tr></thead><tbody>{salesVelocity.filter(v=>v.windowDays===30).map(v=>{
             const r=recommendations.find(x=>x.variantSnapshotId===v.variantSnapshotId)
             const d=v.rateDetails?JSON.parse(v.rateDetails):null
@@ -1478,7 +1479,7 @@ function Orders({
 }) {
   const productByVariantId = new Map(products.map((product) => [product.shopifyVariantId, product]));
 
-  if (!ordersSyncResult || salesVelocity.length === 0) {
+  if (!ordersSyncResult && salesVelocity.length === 0) {
     return (
       <Card>
         <EmptyState
@@ -1505,10 +1506,10 @@ function Orders({
             <Button onClick={onSyncOrders} loading={isSyncingOrders}>Sync Order History</Button>
           </InlineStack>
           <InlineGrid columns={{ xs: 1, md: 4 }} gap="300">
-            <SyncResultMetric label="Orders scanned" value={ordersSyncResult.ordersScanned.toString()} />
+            <SyncResultMetric label="Orders scanned" value={ordersSyncResult?.ordersScanned.toString()??"Saved snapshot"} />
             <SyncResultMetric label="Variants with sales" value={salesVelocity.filter(item => item.unitsSold > 0).length.toString()} />
             <SyncResultMetric label="Daily sales ready" value={salesVelocity.length ? "Yes" : "Pending"} />
-            <SyncResultMetric label="Analysis window" value={`${ordersSyncResult.windowDays} days`} />
+            <SyncResultMetric label="Analysis window" value={`${ordersSyncResult?.windowDays??salesVelocity[0]?.windowDays??30} days`} />
           </InlineGrid>
           {ordersSyncResult?.lastOrderCreatedAt && (
             <Text as="p" tone="subdued">
@@ -2292,7 +2293,7 @@ function getDashboardSummary(
     reorderRiskPending: recommendations.filter((item) => item.riskLevel.startsWith("pending")).length.toString(),
     latestSyncTime: latestSync ? formatDateTime(latestSync) : "No sync yet",
     variantsWithVelocity: new Set(salesVelocity.map((item) => item.variantSnapshotId)).size.toString(),
-    ordersScanned: ordersSyncResult ? ordersSyncResult.ordersScanned.toString() : "Not synced",
+    ordersScanned: ordersSyncResult ? ordersSyncResult.ordersScanned.toString() : salesVelocity.length?"Saved snapshot":"Not synced",
     lastVelocitySyncTime: getLastVelocitySyncTime(salesVelocity, ordersSyncResult),
   };
 }

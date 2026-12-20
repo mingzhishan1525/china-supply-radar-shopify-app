@@ -252,7 +252,20 @@ async function perform(
       where: { shop, status: "SUCCESS", trigger: { endsWith: ":full" } },
       orderBy: { startedAt: "desc" },
     });
+    const known = await db.variantSnapshot.findMany({
+      where: { shop, inventoryKnown: true },
+      select: { shopifyVariantId: true },
+    });
+    const previousAttempt = await db.syncRun.findFirst({
+      where: { shop, status: "FAILED" },
+      orderBy: { startedAt: "desc" },
+    });
     const rebuild =
+      (previousAttempt &&
+        last &&
+        +previousAttempt.startedAt > +last.startedAt) ||
+      known.length !== ids.size ||
+      known.some((v) => !ids.has(v.shopifyVariantId)) ||
       !last ||
       !full ||
       +now - +full.startedAt >= 7 * DAY ||
@@ -347,6 +360,10 @@ async function perform(
               born !== null &&
               (born > cutoff ||
                 (counts.get(id) || 0) >= Math.max(0, (from - floor) / DAY - 1));
+            if (!complete)
+              throw Error(
+                "Missing daily coverage; full reconciliation required",
+              );
             const estimate = demand(
               units,
               30,

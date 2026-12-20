@@ -62,6 +62,7 @@ export type ApiResponse = {
   body: unknown;
 };
 
+import {compareObserved} from "./observed.ts"
 import {transactKit,KitError} from "./supplierKit.ts";
 import {runSync,syncStatus,pilot} from "./coreSync.ts";
 import type {PrismaClient} from "@prisma/client";
@@ -111,11 +112,12 @@ export async function handleApiRequest(
       };
     }
 
-    if(deps.coreDb&&path==="/api/core/supplier-kit"&&method==="POST"){
+    if(deps.coreDb&&["/api/core/supplier-kit","/api/core/observed"].includes(path)&&method==="POST"){
       const session=await requireInstalledShop(query,deps)
       if(!pilot(session.shop))throw new ApiError("pilot","Pilot unavailable",403)
       const ent=await getEntitlements(session.shop,deps)
       const allowed=await allowedVariantIdsForPlan(session.shop,ent,deps)
+      if(path==="/api/core/observed")return {status:200,body:await compareObserved(deps.coreDb,deps.sessionStore,session.shop,body as Parameters<typeof compareObserved>[3],allowed)}
       return {status:200,body:await transactKit(deps.coreDb,session.shop,session.installedAt,body as Parameters<typeof transactKit>[3],{...ent,allowed})}
     }
     if(deps.coreDb&&path==="/api/core/status"&&method==="GET"){

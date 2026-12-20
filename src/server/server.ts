@@ -166,7 +166,7 @@ const server = createServer(async (request, response) => {
       );
       const headers = requestUrl.pathname === "/api/extension/entitlement"
         ? extensionCorsHeaders()
-        : { "Content-Type": "application/json" };
+        : { "Content-Type": "application/json", "Cache-Control":"no-store" };
       response.writeHead(apiResponse.status, headers);
       response.end(JSON.stringify(apiResponse.body));
       return;

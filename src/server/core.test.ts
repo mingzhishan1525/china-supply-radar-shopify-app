@@ -514,3 +514,88 @@ test("uninstall during fetch cannot repopulate records", () =>
     await assert.rejects(runSync(db, s, shop, "daily", now, client));
     assert.equal(await db.dailySkuSales.count(), 0);
   }));
+import { observedRate } from "./observed.ts";
+test("time-matched order lines exclude stockout sales; no inferred gaps", () => {
+  const end = +now,
+    start = end - 30 * DAY;
+  const rows = [
+    { ...order(5), createdAt: new Date(start + DAY).toISOString() },
+    { ...order(3), id: "o2" },
+  ];
+  const d = observedRate(
+    rows,
+    id,
+    end,
+    [
+      { start: "", status: "in" },
+      { start: new Date(end - 15 * DAY).toISOString(), status: "out" },
+    ],
+    true,
+    false,
+  );
+  assert.equal(d.inStock, 5 / 15);
+  assert.equal(d.calendar, 8 / 30);
+  assert.equal(
+    observedRate(rows, id, end, [{ start: "", status: "unknown" }], true, false)
+      .inStock,
+    null,
+  );
+});
+import { createShopifyAdminClient } from "../shopify/adminClient.ts";
+test("GraphQL throttle and HTTP 429 honor restore rate and retry headers", async () => {
+  const sessions = new MemorySessionStore();
+  await sessions.save({ shop, scope: "read_orders", accessToken: "fixture" });
+  let n = 0;
+  const api = await createShopifyAdminClient(shop, sessions, {
+    fetchImpl: async () => {
+      n++;
+      if (n === 1)
+        return new Response(null, {
+          status: 429,
+          headers: { "Retry-After": "2" },
+        });
+      if (n === 2)
+        return Response.json({
+          errors: [{ message: "Throttle", extensions: { code: "THROTTLED" } }],
+          extensions: {
+            cost: {
+              requestedQueryCost: 160,
+              throttleStatus: { currentlyAvailable: 10, restoreRate: 50 },
+            },
+          },
+        });
+      return Response.json({ data: { ok: true } });
+    },
+  });
+  const delays: number[] = [];
+  assert.deepEqual(
+    await retryClient(api, async (d) => {
+      delays.push(d);
+    }).graphql("query"),
+    { ok: true },
+  );
+  assert.ok(delays[0] >= 2000 && delays[1] >= 3000);
+});
+test("scheduled failure isolates shops and backoff avoids repeated attempts", () =>
+  fixture(async (db, s) => {
+    const original = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async (url, init) => {
+      calls++;
+      if (String(url).includes(shop + "/"))
+        return new Response(null, { status: 401 });
+      const { query, variables } = JSON.parse(String(init?.body));
+      return Response.json({ data: await mock(5).graphql(query, variables) });
+    };
+    try {
+      const t = new Date();
+      await tick(db, s, () => true, t);
+      assert.equal((await syncStatus(db, shop, t)).state, "FAILED");
+      assert.equal((await syncStatus(db, peer, t)).state, "SUCCESS");
+      const first = calls;
+      await tick(db, s, () => true, new Date(+t + 1000));
+      assert.equal(calls, first);
+    } finally {
+      globalThis.fetch = original;
+    }
+  }));

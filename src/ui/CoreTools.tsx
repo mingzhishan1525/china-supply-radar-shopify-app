@@ -456,3 +456,209 @@ function Calendar({
     </>
   );
 }
+
+export function RateComparison({
+  products,
+  asOf,
+  submit,
+}: {
+  products: {
+    id?: string;
+    sku: string | null;
+    productTitle: string;
+    title: string;
+  }[];
+  asOf: string;
+  submit: Submit;
+}) {
+  type Result = {
+    rate: {
+      reason: string | null;
+      calendar: number;
+      inStock: number | null;
+      completeness: number;
+      observedDays: number;
+    };
+    calendar: { cover: number; latest: string | null } | null;
+    observed: { cover: number; latest: string | null } | null;
+  };
+  const [id, select] = useState(""),
+    [states, set] = useState([{ start: "", status: "unknown" }]),
+    [confirmed, check] = useState(false),
+    [result, show] = useState<Result | null>(null),
+    [busy, lock] = useState(false),
+    [error, warn] = useState("");
+  const start = new Date(Date.parse(asOf) - 30 * 86400000).toISOString();
+  function reset() {
+    show(null);
+    check(false);
+    warn("");
+  }
+  return (
+    <details className="csr-tools">
+      <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+        Compare observed in-stock sales
+      </summary>
+      <fieldset disabled={busy} style={{ border: 0, padding: "12px 0" }}>
+        <BlockStack gap="300">
+          <p>
+            Use your own store-wide stock records for {start} through {asOf}.
+            Each state lasts until the next change. Mark every unobserved gap
+            unknown. A single snapshot cannot verify a whole day.
+          </p>
+          <label>
+            Variant
+            <select
+              value={id}
+              onChange={(e) => {
+                reset();
+                select(e.target.value);
+                set([{ start: "", status: "unknown" }]);
+              }}
+            >
+              <option value="">Choose SKU</option>
+              {products.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.sku} · {p.productTitle} / {p.title}
+                </option>
+              ))}
+            </select>
+          </label>
+          {states.map((s, i) => (
+            <div className="csr-fields" key={i}>
+              {i ? (
+                <label>
+                  Change at (UTC)
+                  <input
+                    type="datetime-local"
+                    value={s.start}
+                    onChange={(e) => {
+                      reset();
+                      set(
+                        states.map((v, j) =>
+                          i === j ? { ...v, start: e.target.value } : v,
+                        ),
+                      );
+                    }}
+                  />
+                </label>
+              ) : (
+                <p>At window start</p>
+              )}
+              <label>
+                Availability
+                <select
+                  value={s.status}
+                  onChange={(e) => {
+                    reset();
+                    set(
+                      states.map((v, j) =>
+                        i === j ? { ...v, status: e.target.value } : v,
+                      ),
+                    );
+                  }}
+                >
+                  <option value="unknown">Unknown</option>
+                  <option value="in">Observed in stock</option>
+                  <option value="out">Observed out of stock</option>
+                </select>
+              </label>
+              {i > 0 && (
+                <Button
+                  onClick={() => {
+                    reset();
+                    set(states.filter((_, j) => j !== i));
+                  }}
+                >
+                  Remove change
+                </Button>
+              )}
+            </div>
+          ))}
+          <InlineStack>
+            <Button
+              disabled={states.length >= 100}
+              onClick={() => {
+                reset();
+                set([...states, { start: "", status: "unknown" }]);
+              }}
+            >
+              Add change
+            </Button>
+          </InlineStack>
+          <label>
+            <input
+              type="checkbox"
+              checked={confirmed}
+              onChange={(e) => check(e.target.checked)}
+            />{" "}
+            I used recorded times, including all gaps. This comparison will not
+            overwrite the saved recommendation.
+          </label>
+          <InlineStack>
+            <Button
+              disabled={
+                !id ||
+                !confirmed ||
+                busy ||
+                states.slice(1).some((x) => !x.start)
+              }
+              onClick={async () => {
+                lock(true);
+                warn("");
+                show(null);
+                try {
+                  show(
+                    await submit<Result>({
+                      id,
+                      asOf,
+                      confirmed,
+                      states: states.map((v, i) => ({
+                        ...v,
+                        start: i ? v.start + "Z" : start,
+                      })),
+                    }),
+                  );
+                } catch (e) {
+                  warn((e as Error).message);
+                } finally {
+                  lock(false);
+                }
+              }}
+            >
+              Compare with Shopify sales
+            </Button>
+          </InlineStack>
+          {error && <Banner tone="warning">{error}</Banner>}
+          {result && (
+            <div className="csr-preview">
+              <p>
+                Calendar · {result.rate.calendar.toFixed(2)} units/day ·{" "}
+                {result.calendar?.cover ?? "—"} days of cover · Order by{" "}
+                {result.calendar?.latest ?? "—"}
+              </p>
+              <p>
+                Merchant-observed time ·{" "}
+                {(100 * result.rate.completeness).toFixed(1)}% known ·{" "}
+                {result.rate.observedDays.toFixed(2)} days in stock
+              </p>
+              {result.rate.reason ? (
+                <p>
+                  Using calendar rate · Low confidence ·{" "}
+                  {result.rate.reason.replaceAll("_", " ")}
+                </p>
+              ) : (
+                <p>
+                  In stock · {result.rate.inStock?.toFixed(2)} units/day ·{" "}
+                  {result.observed?.cover ?? "—"} days of cover · Order by{" "}
+                  {result.observed?.latest ?? "—"}. Observed sales only, not
+                  latent demand.
+                </p>
+              )}
+            </div>
+          )}
+        </BlockStack>
+      </fieldset>
+    </details>
+  );
+}
