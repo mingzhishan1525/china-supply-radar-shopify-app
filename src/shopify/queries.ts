@@ -33,6 +33,7 @@ export const PRODUCTS_FOR_SYNC_QUERY = `#graphql
             sku
             price
             inventoryQuantity
+            createdAt
             updatedAt
           }
         }
@@ -74,11 +75,13 @@ export const ORDERS_FOR_SALES_VELOCITY_QUERY = `#graphql
       nodes {
         id
         createdAt
+        updatedAt
         cancelledAt
         lineItems(first: $lineItemsFirst) {
           pageInfo { hasNextPage endCursor }
           nodes {
             quantity
+            currentQuantity
             variant {
               id
             }
@@ -96,7 +99,7 @@ export const PRODUCT_VARIANTS_PAGE_QUERY = `#graphql
     product(id: $id) {
       variants(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { id title sku price inventoryQuantity updatedAt }
+        nodes { id title sku price inventoryQuantity createdAt updatedAt }
       }
     }
   }
@@ -106,7 +109,7 @@ export const ORDER_LINE_ITEMS_PAGE_QUERY = `#graphql
     order(id: $id) {
       lineItems(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { quantity variant { id } title name }
+        nodes { quantity currentQuantity variant { id } title name }
       }
     }
   }

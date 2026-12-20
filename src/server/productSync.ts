@@ -15,6 +15,7 @@ export type VariantSnapshot = {
   title: string;
   productTitle: string;
   price: string | null;
+  inventoryKnown?: boolean;
   inventoryQuantity: number;
   shopifyUpdatedAt: Date | string | null;
   syncedAt?: Date | string;
@@ -48,6 +49,7 @@ type VariantSnapshotUpdate = {
   title: string;
   productTitle: string;
   price: string | null;
+  inventoryKnown?: boolean;
   inventoryQuantity: number;
   shopifyUpdatedAt: Date | string | null;
   syncedAt: Date;
@@ -67,6 +69,7 @@ type ProductSyncResponse = {
           title: string;
           sku: string | null;
           price: string | null;
+          createdAt?: string;
           inventoryQuantity: number | null;
           updatedAt?: string;
         }>;
@@ -82,6 +85,7 @@ export async function syncProductsForShop(
     prisma: VariantSnapshotPrismaClient;
     graphqlClient?: ShopifyGraphqlClient;
     now?: Date;
+    creation?: Map<string,string>;
   },
 ): Promise<SyncProductsResult> {
   const graphqlClient =
@@ -111,6 +115,7 @@ export async function syncProductsForShop(
         }
 
         try {
+          if(variant.createdAt) deps.creation?.set(variant.id,variant.createdAt);
           await deps.prisma.variantSnapshot.upsert({
             where: {
               shop_shopifyVariantId: {
@@ -126,6 +131,7 @@ export async function syncProductsForShop(
               title: variant.title || "Default",
               productTitle: product.title || "Untitled product",
               price: variant.price || null,
+              inventoryKnown: variant.inventoryQuantity != null,
               inventoryQuantity: variant.inventoryQuantity ?? 0,
               shopifyUpdatedAt: variant.updatedAt || product.updatedAt || null,
               syncedAt,
@@ -136,6 +142,7 @@ export async function syncProductsForShop(
               title: variant.title || "Default",
               productTitle: product.title || "Untitled product",
               price: variant.price || null,
+              inventoryKnown: variant.inventoryQuantity != null,
               inventoryQuantity: variant.inventoryQuantity ?? 0,
               shopifyUpdatedAt: variant.updatedAt || product.updatedAt || null,
               syncedAt,
@@ -166,6 +173,7 @@ export async function syncInventoryForShop(
     prisma: VariantSnapshotPrismaClient;
     graphqlClient?: ShopifyGraphqlClient;
     now?: Date;
+    creation?: Map<string,string>;
   },
 ): Promise<SyncProductsResult> {
   return syncProductsForShop(shop, deps);

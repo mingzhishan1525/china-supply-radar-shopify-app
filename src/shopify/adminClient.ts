@@ -19,6 +19,7 @@ export class ShopifyAdminError extends Error {
     | "shop_not_installed"
     | "network_error"
     | "graphql_error";
+  retryAfterMs?: number;
   readonly status?: number;
 
   constructor(
@@ -104,11 +105,14 @@ export async function createShopifyAdminClient(
       }
 
       if (response.status === 429) {
-        throw new ShopifyAdminError(
+        const limit=new ShopifyAdminError(
           "throttled",
           "Shopify Admin API throttled the request",
           response.status,
         );
+        const delay=Number(response.headers.get("Retry-After"))
+        limit.retryAfterMs=Number.isFinite(delay)?delay*1000:0
+        throw limit
       }
 
       if (!response.ok) {
@@ -121,9 +125,16 @@ export async function createShopifyAdminClient(
 
       const payload = (await response.json()) as {
         data?: TData;
-        errors?: Array<{ message: string }>;
+        errors?: Array<{ message: string; extensions?:{code?:string} }>;
+        extensions?:{cost?:{requestedQueryCost:number;throttleStatus?:{currentlyAvailable:number;restoreRate:number}}};
       };
 
+      if (payload.errors?.some(e=>e.extensions?.code==="THROTTLED")) {
+        const cost=payload.extensions?.cost,t=cost?.throttleStatus
+        const err=new ShopifyAdminError("throttled","Shopify throttled the request",429)
+        if(t&&cost&&t.restoreRate>0)err.retryAfterMs=Math.ceil(1000*Math.max(0,cost.requestedQueryCost-t.currentlyAvailable)/t.restoreRate)
+        throw err
+      }
       if (payload.errors?.length) {
         throw new ShopifyAdminError(
           "graphql_error",

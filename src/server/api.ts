@@ -62,7 +62,11 @@ export type ApiResponse = {
   body: unknown;
 };
 
+import {transactKit,KitError} from "./supplierKit.ts";
+import {runSync,syncStatus,pilot} from "./coreSync.ts";
+import type {PrismaClient} from "@prisma/client";
 export type ApiDeps = {
+  coreDb?:PrismaClient;
   sessionStore: SessionStore;
   prisma: VariantSnapshotPrismaClient;
   supplyChain: SupplyChainClient;
@@ -107,6 +111,21 @@ export async function handleApiRequest(
       };
     }
 
+    if(deps.coreDb&&path==="/api/core/supplier-kit"&&method==="POST"){
+      const session=await requireInstalledShop(query,deps)
+      if(!pilot(session.shop))throw new ApiError("pilot","Pilot unavailable",403)
+      const ent=await getEntitlements(session.shop,deps)
+      const allowed=await allowedVariantIdsForPlan(session.shop,ent,deps)
+      return {status:200,body:await transactKit(deps.coreDb,session.shop,session.installedAt,body as Parameters<typeof transactKit>[3],{...ent,allowed})}
+    }
+    if(deps.coreDb&&path==="/api/core/status"&&method==="GET"){
+      const {shop}=await requireInstalledShop(query,deps)
+      if(pilot(shop))return {status:200,body:{enabled:true,...await syncStatus(deps.coreDb,shop)}}
+      const velocity=await deps.coreDb.salesVelocity.findFirst({where:{shop,windowDays:30},orderBy:{calculatedTo:"asc"}})
+      const product=await deps.coreDb.variantSnapshot.findFirst({where:{shop},orderBy:{syncedAt:"asc"}})
+      const asOf=velocity&&product?new Date(Math.min(+product.syncedAt,+velocity.calculatedTo)):null
+      return {status:200,body:{enabled:false,state:"MANUAL",asOf,stale:!asOf||Date.now()-+asOf>36*3600000}}
+    }
     if (method === "GET" && path === "/api/shop") {
       const session = await requireInstalledShop(query, deps);
 
@@ -280,6 +299,7 @@ export async function handleApiRequest(
 
     if (method === "POST" && path === "/api/sync/products") {
       const session = await requireInstalledShop(query, deps);
+      if(deps.coreDb&&pilot(session.shop))return {status:200,body:await runSync(deps.coreDb,deps.sessionStore,session.shop,"manual")}
       const result = await syncProductsForShop(session.shop, deps);
 
       return {
@@ -291,6 +311,10 @@ export async function handleApiRequest(
     if (method === "POST" && path === "/api/sync/orders") {
       const session = await requireInstalledShop(query, deps);
       const windowDays = parseWindowDays(query.get("windowDays"));
+      if(deps.coreDb&&pilot(session.shop)){
+        if(windowDays!==30)throw new ApiError("unsupported_window","This pilot uses the 30-day window.",400)
+        return {status:200,body:await runSync(deps.coreDb,deps.sessionStore,session.shop,"manual")}
+      }
       const result = await syncOrdersAndSalesVelocityForShop(session.shop, {
         sessionStore: deps.sessionStore,
         prisma: deps.supplyChain,
@@ -428,7 +452,7 @@ export async function handleApiRequest(
 
       if (method === "GET") {
         const entitlements = await getEntitlements(session.shop, deps);
-        const rows = await listRecommendations(session.shop, deps.supplyChain);
+        const rows = deps.coreDb&&pilot(session.shop)&&(await syncStatus(deps.coreDb,session.shop)).stale?[]:await listRecommendations(session.shop, deps.supplyChain);
         return {
           status: 200,
           body: {
@@ -443,7 +467,7 @@ export async function handleApiRequest(
     if (method === "GET" && path === "/api/reorder-queue") {
       const session = await requireInstalledShop(query, deps);
       const entitlements = await getEntitlements(session.shop, deps);
-      const rows = await listReorderQueue(session.shop, deps.supplyChain);
+      const rows = deps.coreDb&&pilot(session.shop)&&(await syncStatus(deps.coreDb,session.shop)).stale?[]:await listReorderQueue(session.shop, deps.supplyChain);
 
       return {
         status: 200,
@@ -458,7 +482,12 @@ export async function handleApiRequest(
     if (method === "POST" && path === "/api/recommendations/generate") {
       const session = await requireInstalledShop(query, deps);
       const entitlements = await getEntitlements(session.shop, deps);
-      const result = await generateRecommendationsForShop(session.shop, deps.supplyChain);
+      const core=deps.coreDb
+      const result = core&&pilot(session.shop)?await withShopLifecycle(core,session.shop,()=>core.$transaction(async tx=>{
+       const status=await syncStatus(tx,session.shop)
+       if(!status.asOf||status.stale)return {recommendations:[],generatedCount:0,skippedCount:0}
+       return generateRecommendationsForShop(session.shop,tx,status.asOf)
+      })):await generateRecommendationsForShop(session.shop, deps.supplyChain);
       const visibleRecommendations = await filterRowsByPlanSkuLimit(
         session.shop,
         entitlements,
@@ -533,6 +562,7 @@ export async function handleApiRequest(
         throw new ApiError("missing_config", "AI configuration is unavailable", 503);
       }
       const entitlements = await getEntitlements(session.shop, deps);
+      if(deps.coreDb&&pilot(session.shop)&&(await syncStatus(deps.coreDb,session.shop)).stale)throw new ApiError("stale","Sync before running a diagnosis.",409)
       const feature = path === "/api/ai/weekly-brief" ? "weekly_brief" : "inventory_diagnosis";
       const response = await runAiInventoryCopilot(session.shop, feature, entitlements, {
         config: deps.config,
@@ -550,6 +580,7 @@ export async function handleApiRequest(
       body: errorBody("not_found", "API route was not found"),
     };
   } catch (error) {
+    if(error instanceof KitError)return {status:422,body:errorBody("invalid_csv",error.message)}
     if (error instanceof ApiError) {
       return {
         status: error.status,
@@ -603,7 +634,7 @@ export async function handleApiRequest(
       };
     }
 
-    console.error("[API internal error]", error);
+    console.error("[API internal error]", error instanceof Error?error.name:"unknown");
     return {
       status: 500,
       body: errorBody("internal_error", "We couldn't complete this request. Please try again."),

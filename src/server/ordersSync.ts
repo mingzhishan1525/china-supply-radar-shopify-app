@@ -33,11 +33,13 @@ type OrdersResponse = {
     nodes: Array<{
       id: string;
       createdAt: string;
+      updatedAt?: string;
       cancelledAt: string | null;
       lineItems: {
         pageInfo?: PageInfo;
         nodes: Array<{
           quantity: number;
+          currentQuantity?: number;
           variant: { id: string } | null;
           title?: string | null;
           name?: string | null;
@@ -193,7 +195,7 @@ export async function syncOrdersAndSalesVelocityForShop(
   };
 }
 
-async function fetchOrdersForSalesVelocity(
+export async function fetchOrdersForSalesVelocity(
   graphqlClient: ShopifyGraphqlClient,
   calculatedFrom: Date,
   calculatedTo: Date,
@@ -206,9 +208,9 @@ async function fetchOrdersForSalesVelocity(
     const payload: OrdersResponse = await graphqlClient.graphql<OrdersResponse>(
       ORDERS_FOR_SALES_VELOCITY_QUERY,
       {
-        first: 100,
+        first: 10,
         after,
-        lineItemsFirst: 100,
+        lineItemsFirst: 20,
         query: `created_at:>=${calculatedFrom.toISOString()} created_at:<=${calculatedTo.toISOString()}`,
       },
     );

@@ -1,3 +1,4 @@
+import {tick,pilot} from "./coreSync.ts";
 import { embeddedAppUrl } from "./billingReturn.ts";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
@@ -22,6 +23,14 @@ import {
 const config = loadConfigOrExit();
 const stateStore = new MemoryOAuthStateStore();
 const { sessionStore, variantStore, supplyChainStore, aiUsageStore } = await createStores(config);
+const coreDb="$transaction" in supplyChainStore?supplyChainStore:undefined;
+if(coreDb&&process.env.CSR_PILOT_SHOPS){
+ let busy=false
+ const check=async()=>{if(busy)return;busy=true
+ try{await tick(coreDb,sessionStore,pilot)}catch{console.warn("core_tick_failed")}finally{busy=false}}
+ setTimeout(check,15000).unref()
+ setInterval(check,15*60000).unref()
+}
 const distDir = resolve(process.cwd(), "dist");
 
 const server = createServer(async (request, response) => {
@@ -141,6 +150,7 @@ const server = createServer(async (request, response) => {
         requestUrl.searchParams,
         {
           sessionStore,
+          coreDb,
           prisma: variantStore,
           supplyChain: supplyChainStore,
           aiUsageStore,
@@ -246,7 +256,12 @@ function readBody(request: NodeJS.ReadableStream): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
 
-    request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    let size=0
+    request.on("data", (chunk) => {
+      size+=Buffer.byteLength(chunk)
+      if(size>2000000)reject(Error("Request too large"))
+      else chunks.push(Buffer.from(chunk))
+    });
     request.on("error", reject);
     request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
   });

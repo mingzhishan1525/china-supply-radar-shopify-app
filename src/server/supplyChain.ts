@@ -1,4 +1,5 @@
-import { calculateReorderRecommendation } from "../domain/reorder.ts";
+import {planDates,type Schedule} from "../domain/intelligence.ts";
+import { calculateReorderRecommendation, determineRiskLevel } from "../domain/reorder.ts";
 import type { VariantSnapshot } from "./productSync.ts";
 
 export type SupplierRecord = {
@@ -9,6 +10,7 @@ export type SupplierRecord = {
   province: string | null;
   city: string | null;
   contactName: string | null;
+  schedule?: string|null;
   contactEmail: string | null;
   contactPhone: string | null;
   wechat: string | null;
@@ -55,6 +57,7 @@ export type RecommendationRecord = {
   shop: string;
   variantSnapshotId: string;
   supplierId: string | null;
+  scheduleDetails?:string|null;
   currentInventory: number;
   estimatedDailySales: number | null;
   inventoryCoverDays: number | null;
@@ -273,14 +276,15 @@ export async function generateRecommendationsForShop(
   prisma: SupplyChainClient,
   now = new Date(),
 ): Promise<GenerateRecommendationsResult> {
-  const [variants, mappings, velocities] = await Promise.all([
+  const [variants, mappings, velocities,suppliers] = await Promise.all([
     prisma.variantSnapshot.findMany({ where: { shop } }),
     prisma.supplierMapping.findMany({ where: { shop } }),
     prisma.salesVelocity.findMany({ where: { shop } }),
+    prisma.supplier.findMany({where:{shop,isActive:true}}),
   ]);
   const mappingsByVariant = new Map(mappings.map((mapping) => [mapping.variantSnapshotId, mapping]));
   const velocitiesByVariant = new Map(
-    velocities.map((velocity) => [velocity.variantSnapshotId, velocity]),
+    velocities.filter(v=>v.windowDays===30).map((velocity) => [velocity.variantSnapshotId, velocity]),
   );
   const recommendations: RecommendationRecord[] = [];
   let skippedCount = 0;
@@ -294,7 +298,8 @@ export async function generateRecommendationsForShop(
     const variantSnapshotId = variant.id || variant.shopifyVariantId;
     const mapping = mappingsByVariant.get(variantSnapshotId);
     const velocity = velocitiesByVariant.get(variantSnapshotId);
-    const recommendation = buildRecommendation(shop, variant, mapping, velocity, now);
+    const supplier=suppliers.find(s=>s.id===mapping?.supplierId)
+    const recommendation = buildRecommendation(shop, variant, mapping, velocity, now,supplier?.schedule?JSON.parse(supplier.schedule):undefined);
     const saved = await prisma.recommendation.upsert({
       where: {
         shop_variantSnapshotId: {
@@ -304,6 +309,7 @@ export async function generateRecommendationsForShop(
       },
       create: recommendation,
       update: {
+        scheduleDetails:recommendation.scheduleDetails??null,
         supplierId: recommendation.supplierId,
         currentInventory: recommendation.currentInventory,
         estimatedDailySales: recommendation.estimatedDailySales,
@@ -379,9 +385,11 @@ function buildRecommendation(
   mapping: SupplierMappingRecord | undefined,
   velocity: SalesVelocityRecord | undefined,
   now: Date,
+  schedule?:Schedule,
 ): RecommendationRecord {
   const variantSnapshotId = variant.id || variant.shopifyVariantId;
 
+  if(variant.inventoryKnown===false)return baseRecommendation(shop,variantSnapshotId,mapping,variant.inventoryQuantity,{riskLevel:"pending_inventory",reason:"inventory_unknown"})
   if (variant.inventoryQuantity <= 0) {
     return baseRecommendation(shop, variantSnapshotId, mapping, variant.inventoryQuantity, {
       riskLevel: "out_of_stock",
@@ -422,7 +430,15 @@ function buildRecommendation(
     now,
   );
 
+  const dates=schedule&&recommendation.inventoryCoverageDays!==null?planDates(now.getTime(),schedule,recommendation.inventoryCoverageDays):null
+  if(dates){
+    const coverage=recommendation.inventoryCoverageDays!
+    const lead=coverage-dates.windowDays
+    recommendation.latestReorderDate=dates.latest+"T00:00:00.000Z"
+    recommendation.riskLevel=determineRiskLevel({inventoryCoverageDays:coverage,totalLeadTimeDays:lead,riskReasons:dates.windowDays<=14?["Inventory buffer is less than 14 days"]:[]})
+  }
   return {
+    scheduleDetails:dates?JSON.stringify(dates):null,
     shop,
     variantSnapshotId,
     supplierId: mapping.supplierId,

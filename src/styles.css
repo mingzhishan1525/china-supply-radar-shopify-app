@@ -310,3 +310,12 @@ body {
     padding-top: 48px;
   }
 }
+
+.csr-tools label {display:block;font-weight:550;overflow-wrap:anywhere}
+.csr-tools input:not([type=checkbox]),.csr-tools select {display:block;width:100%;min-width:0;padding:8px 10px;background:white;color:#232624;border:1px solid #9ca5a2;border-radius:8px;margin-top:5px;font:inherit;font-weight:400}
+.csr-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:12px;align-items:end}
+.csr-preview {background:#e6f3ed;color:#164c3d;border-radius:10px;padding:14px}
+.csr-scroll {overflow:auto;max-height:320px}
+.csr-scroll table {width:100%;text-align:left;border-collapse:collapse}
+.csr-scroll th,.csr-scroll td {white-space:nowrap;padding:8px 12px;border-bottom:1px solid #e2e5e5}
+.csr-scroll strong {color:#923600}

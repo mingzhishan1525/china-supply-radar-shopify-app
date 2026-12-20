@@ -25,6 +25,7 @@ import { withSessionTokenRetry } from "./sessionRetry";
 import { AiCopilotCard, type AiCopilotApiResponse } from "./AiCopilotCard";
 import enTranslations from "@shopify/polaris/locales/en.json";
 import type { ReactNode } from "react";
+import {CoreTools} from "./CoreTools";
 import { useEffect, useMemo, useState } from "react";
 import {
   calculateReorderRecommendation,
@@ -119,12 +120,14 @@ type VariantSnapshot = {
   title: string;
   productTitle: string;
   price: string | null;
+  inventoryKnown?:boolean;
   inventoryQuantity: number;
   syncedAt?: string;
   updatedAt?: string;
 };
 
 type Supplier = {
+  schedule?:string|null;
   id: string;
   name: string;
   city: string | null;
@@ -149,6 +152,7 @@ type SupplierMapping = {
 };
 
 type Recommendation = {
+  scheduleDetails?:string|null;
   id: string;
   variantSnapshotId: string;
   supplierId: string | null;
@@ -162,6 +166,7 @@ type Recommendation = {
 };
 
 type SalesVelocity = {
+  rateDetails?:string|null;
   id: string;
   shopifyVariantId: string;
   variantSnapshotId: string;
@@ -248,6 +253,7 @@ type ProductInsight = {
   variantTitle: string;
   sku?: string;
   supplierName?: string;
+  inventoryKnown?:boolean;
   inventoryQuantity: number;
   inventoryCoverageLabel: string;
   latestReorderLabel: string;
@@ -278,7 +284,7 @@ type BadgeTone = "attention" | "critical" | "info" | "success" | "warning";
 type SkuRiskCard = {
   id: string;
   productName: string;
-  stock: number;
+  stock: number|string;
   coverageDays: string;
   riskLevel: string;
   tone: BadgeTone;
@@ -330,9 +336,11 @@ export default function App() {
   });
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [mappings, setMappings] = useState<SupplierMapping[]>([]);
-  const [recommendations, setRecommendations] = useState<Recommendation[]>([]);
+  type Status={enabled:boolean;state:string;asOf:string|null;lastSuccess?:string;stale:boolean;error?:string}
+  const [sync,setSync]=useState<Status|null>(null)
+  const [savedRecommendations, setRecommendations] = useState<Recommendation[]>([]);
   const [salesVelocity, setSalesVelocity] = useState<SalesVelocity[]>([]);
-  const [reorderQueue, setReorderQueue] = useState<ReorderQueueItem[]>([]);
+  const [savedQueue, setReorderQueue] = useState<ReorderQueueItem[]>([]);
   const [ordersSyncResult, setOrdersSyncResult] = useState<OrdersSyncResult | null>(null);
   const [billingState, setBillingState] = useState<BillingState>({ status: "unknown" });
   const [isCancellingBilling, setIsCancellingBilling] = useState(false);
@@ -359,19 +367,24 @@ export default function App() {
     });
   }, [demoMode, host, shop]);
 
+  const stale=!demoMode&&(!sync||sync.stale||!sync.asOf||Date.now()-Date.parse(sync.asOf)>36*3600000)
+  const recommendations=stale?[]:savedRecommendations
+  const reorderQueue=stale?[]:savedQueue
   const loadSupplyChainData = async () => {
     if (!shop) {
       return;
     }
 
     await Promise.all([
+      fetchJson<Status>(`/api/core/status?shop=${encodeURIComponent(shop)}`),
       fetchJson<{ suppliers: Supplier[] }>(`/api/suppliers?shop=${encodeURIComponent(shop)}`),
       fetchJson<{ mappings: SupplierMapping[] }>(`/api/supplier-mappings?shop=${encodeURIComponent(shop)}`),
       fetchJson<{ recommendations: Recommendation[] }>(`/api/recommendations?shop=${encodeURIComponent(shop)}`),
       fetchJson<{ salesVelocity: SalesVelocity[] }>(`/api/sales-velocity?shop=${encodeURIComponent(shop)}`),
       fetchJson<{ queue: ReorderQueueItem[] }>(`/api/reorder-queue?shop=${encodeURIComponent(shop)}`),
     ])
-      .then(([suppliersPayload, mappingsPayload, recommendationsPayload, velocityPayload, queuePayload]) => {
+      .then(([status,suppliersPayload, mappingsPayload, recommendationsPayload, velocityPayload, queuePayload]) => {
+        setSync(status);
         setSuppliers(suppliersPayload.suppliers);
         setMappings(mappingsPayload.mappings);
         setRecommendations(recommendationsPayload.recommendations);
@@ -380,7 +393,7 @@ export default function App() {
         setDataError(null);
       })
       .catch((error) => {
-        setDataError(error instanceof Error ? error.message : "Unable to load supplier data");
+        setSync(null);setDataError(error instanceof Error ? error.message : "Unable to load supplier data");
       });
   };
 
@@ -401,6 +414,17 @@ export default function App() {
     return payload.products;
   };
 
+  useEffect(()=>{
+    if(!shop||demoMode)return
+    const timer=setInterval(async()=>{
+      try{
+        const next=await fetchJson<Status>(`/api/core/status?shop=${encodeURIComponent(shop)}`)
+        if(next.asOf!==sync?.asOf){setSync(null);await Promise.all([loadProducts(),loadSupplyChainData()])}
+        else setSync(next)
+      }catch{setSync(null)}
+    },60000)
+    return ()=>clearInterval(timer)
+  },[shop,demoMode,sync?.asOf])
   const syncProducts = async () => {
     if (!shop) {
       return;
@@ -442,13 +466,14 @@ export default function App() {
         { method: "POST" },
       );
       setOrdersSyncResult(result);
+      await loadProducts();
       await fetchJson(`/api/recommendations/generate?shop=${encodeURIComponent(shop)}`, {
         method: "POST",
       });
       await loadSupplyChainData();
       setDataError(null);
     } catch (error) {
-      setDataError(error instanceof Error ? error.message : "Unable to sync orders");
+      await loadSupplyChainData();setDataError(error instanceof Error ? error.message : "Unable to sync orders");
     } finally {
       setIsSyncingOrders(false);
     }
@@ -665,6 +690,10 @@ export default function App() {
         },
       ]}
     >
+      {!demoMode&&<Box paddingBlockEnd="400"><Banner tone={stale||sync?.state==="FAILED"?"warning":"info"} title={stale?"Data outdated or unverified · Recommendations paused":"Inventory and sales snapshot"}>
+        <p>Status {sync?.state??"UNKNOWN"} · Data as of {sync?.asOf?new Date(sync.asOf).toUTCString():"unknown"} · Last successful sync {sync?.lastSuccess?new Date(sync.lastSuccess).toUTCString():"not recorded"}</p>
+        <p>{sync?.error&&sync.error+" · "}{stale?"Sync products and orders before relying on reorder dates.":"Estimates use the last saved data."} {sync?.enabled?"Daily pilot · 30-day calendar sales. Point inventories cannot establish in-stock duration.":""}</p>
+      </Banner></Box>}
       {billingState.status === "ready" && !isPro && !dismissedPlanBanner ? (
         <Banner
           title="Free plan: 50 SKUs, 5 suppliers, 2 AI checks/mo"
@@ -727,6 +756,7 @@ export default function App() {
         ) : null}
         {selectedTab === 1 ? (
           <BlockStack gap="400">
+            {sync?.enabled&&shop&&<CoreTools suppliers={suppliers} refresh={loadSupplyChainData} submit={data=>fetchJson(`/api/core/supplier-kit?shop=${encodeURIComponent(shop)}`,{method:"POST",body:JSON.stringify(data)})}/>}
             <Suppliers
               shop={shop}
               suppliers={suppliers}
@@ -750,6 +780,16 @@ export default function App() {
             </Card>
           </BlockStack>
         ) : null}
+        {sync?.enabled&&[2,3].includes(selectedTab)&&<Box paddingBlockEnd="400"><Card><BlockStack gap="200">
+          <Text as="h2" variant="headingMd">How the estimate was made</Text>
+          <p>Net units ÷ 30 calendar days. In-stock estimates require matched sales and observed durations. They do not measure latent demand. Dates use the saved snapshot, production time, logistics and safety buffer.</p>
+          <div className="csr-scroll"><table><thead><tr><th>SKU</th><th>Rate / day</th><th>In-stock time coverage</th><th>Confidence · Reason</th><th>Completion / arrival / order by</th></tr></thead><tbody>{salesVelocity.filter(v=>v.windowDays===30).map(v=>{
+            const r=recommendations.find(x=>x.variantSnapshotId===v.variantSnapshotId)
+            const d=v.rateDetails?JSON.parse(v.rateDetails):null
+            const dates=r?.scheduleDetails?JSON.parse(r.scheduleDetails):null
+            return <tr key={v.id}><td>{productsState.snapshots.find(p=>p.id===v.variantSnapshotId)?.sku||"—"}</td><td>{v.estimatedDailySales.toFixed(2)} · {d?.basis||"CALENDAR"}</td><td>{d?Math.round(100*d.completeness)+"%":"Unknown"}</td><td>{d?.confidence||"Unknown"} · {d?.reason?.replaceAll("_"," ")||"—"}</td><td>{dates?[dates.completion,dates.arrival,dates.latest].join(" / "):r?.latestReorderDate?.slice(0,10)||"Pending"}</td></tr>
+          })}</tbody></table></div>
+        </BlockStack></Card></Box>}
         {selectedTab === 2 ? (
           <Orders
             products={productsState.snapshots}
@@ -759,7 +799,7 @@ export default function App() {
             onSyncOrders={syncOrders}
           />
         ) : null}
-        {selectedTab === 3 ? (
+        {selectedTab === 3 && stale ? <Banner tone="warning">Refresh data to calculate reorder dates. Previous recommendations are hidden.</Banner> : selectedTab === 3 ? (
           <Recommendations
             shop={shop}
             isPaid={isPro}
@@ -1999,9 +2039,9 @@ function RecommendationTable({
             : "Product";
           const velocityLabel =
             item.estimatedDailySales === null
-              ? "No recent orders"
+              ? "Estimate unavailable"
               : `${item.estimatedDailySales.toFixed(2)}/day`;
-          const coverLabel =
+          const coverLabel = item.reason==="inventory_unknown"?"Inventory unknown":
             item.inventoryCoverDays === null
               ? `${item.currentInventory} in stock`
               : `${item.inventoryCoverDays}d cover (${item.currentInventory} left)`;
@@ -2042,7 +2082,7 @@ function RecommendationTable({
       rows={productInsights.map((item) => [
         `${item.productTitle} / ${item.variantTitle}`,
         item.supplierName || "Needs supplier data",
-        item.inventoryQuantity,
+        item.inventoryKnown===false?"Unknown":item.inventoryQuantity,
         item.inventoryCoverageLabel,
         item.latestReorderLabel,
         <Badge key={item.shopifyVariantId} tone={item.riskTone}>
@@ -2104,7 +2144,7 @@ function ProductsMappingTable({
 
         return [
           `${snapshot.productTitle} / ${snapshot.title}`,
-          snapshot.inventoryQuantity,
+          snapshot.inventoryKnown===false?"Unknown":snapshot.inventoryQuantity,
           velocity ? `${velocity.estimatedDailySales.toFixed(2)} units/day` : "Needs sales data",
           <Select
             key={snapshot.id || snapshot.shopifyVariantId}
@@ -2118,8 +2158,8 @@ function ProductsMappingTable({
             disabled={isMapping || !suppliers.length}
             onChange={(supplierId) => void saveMapping(snapshot, supplierId)}
           />,
-          mapping ? `${mapping.factoryLeadTimeDays} days` : "Not set",
-          mapping ? `${mapping.reorderBufferDays} days` : "7 days",
+          supplier?.schedule?`${JSON.parse(supplier.schedule).production} days · schedule`:mapping ? `${mapping.factoryLeadTimeDays} days` : "Not set",
+          supplier?.schedule?`${JSON.parse(supplier.schedule).buffer} days · schedule`:mapping ? `${mapping.reorderBufferDays} days` : "7 days",
           supplier ? <Badge tone="success">Mapped</Badge> : <Badge tone="warning">Needs supplier mapping</Badge>,
         ];
       })}
@@ -2135,6 +2175,7 @@ function buildProductInsights(productsState: ProductsState, demoMode: boolean): 
       productTitle: snapshot.productTitle,
       variantTitle: snapshot.title,
       sku: snapshot.sku || undefined,
+      inventoryKnown:snapshot.inventoryKnown,
       inventoryQuantity: snapshot.inventoryQuantity,
       inventoryCoverageLabel: "Unknown velocity",
       latestReorderLabel: "Needs sales data",
@@ -2238,7 +2279,7 @@ function getDashboardSummary(
     totalProducts: snapshots.length
       ? snapshots.length.toString()
       : productInsights.length.toString(),
-    lowStockProducts: snapshots.filter((snapshot) => snapshot.inventoryQuantity <= 0).length.toString(),
+    lowStockProducts: snapshots.filter((snapshot) => snapshot.inventoryKnown!==false&&snapshot.inventoryQuantity <= 0).length.toString(),
     criticalRiskCount: recommendations.filter((item) => item.riskLevel === "critical" || item.riskLevel === "out_of_stock").length.toString(),
     highRiskCount: recommendations.filter((item) => item.riskLevel === "high").length.toString(),
     mediumRiskCount: recommendations.filter((item) => item.riskLevel === "medium").length.toString(),
@@ -2480,7 +2521,7 @@ function getSkuCards(
         return {
           id: item.id,
           productName: name,
-          stock: item.currentInventory,
+          stock: item.reason==="inventory_unknown"?"Unknown":item.currentInventory,
           coverageDays: item.inventoryCoverDays === null ? "—" : `${item.inventoryCoverDays}d`,
           riskLevel: formatRiskLevel(item.riskLevel),
           tone: recommendationTone(item.riskLevel),
@@ -2498,7 +2539,7 @@ function getSkuCards(
     return {
       id: item.shopifyVariantId,
       productName: name,
-      stock: item.inventoryQuantity,
+      stock: item.inventoryKnown===false?"Unknown":item.inventoryQuantity,
       coverageDays: recommendation?.inventoryCoverDays ? `${recommendation.inventoryCoverDays}d` : "—",
       riskLevel: recommendation ? formatRiskLevel(recommendation.riskLevel) : formatRiskLevel(item.riskLabel),
       tone: recommendation ? recommendationTone(recommendation.riskLevel) : item.riskTone,

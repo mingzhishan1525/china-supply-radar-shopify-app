@@ -12,6 +12,9 @@ export type ShopDataCleanupStore = {
   supplierMapping?: DeleteManyModel;
   salesVelocity?: DeleteManyModel;
   recommendation?: DeleteManyModel;
+  syncRun?: DeleteManyModel;
+  inventoryObservation?: DeleteManyModel;
+  dailySkuSales?: DeleteManyModel;
   aiUsageLog?: DeleteManyModel;
 };
 
@@ -137,7 +140,7 @@ export async function handleShopRedactWebhook(
   console.log(`[SECURITY] Received SHOP_REDACT for shop: ${shopDomain}`);
   console.log(`[INFO] Deleting all shop-specific session data for: ${shopDomain}`);
   
-  await deleteShopDataForShop(shopDomain, sessionStore, cleanupStores);
+  await withShopLifecycle(sessionStore,shopDomain,()=>deleteShopDataForShop(shopDomain, sessionStore, cleanupStores));
   
   console.log(`[INFO] Shop data deletion completed for: ${shopDomain}`);
 }
@@ -156,7 +159,7 @@ export async function deleteShopDataForShop(
     store.recommendation,
     store.supplier,
     store.shopSession,
-    store.aiUsageLog,
+    store.aiUsageLog,store.syncRun,store.inventoryObservation,store.dailySkuSales,
   ]);
 
   await Promise.all(
