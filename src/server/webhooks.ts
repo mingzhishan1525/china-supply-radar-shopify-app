@@ -57,8 +57,8 @@ export async function handleAppUninstalledWebhook(
   config: AppConfig,
   sessionStore: SessionStore,
   cleanupStores: ShopDataCleanupStore[] = [],
-  trackEvent = trackGrowthEvent,
-  trackRevenue = trackRevenueEvent,
+  _trackEvent = trackGrowthEvent,
+  _trackRevenue = trackRevenueEvent,
 ): Promise<void> {
   const shopDomain = getAuthenticatedShopDomain(rawBody, headers, config.apiSecret);
 
@@ -71,23 +71,9 @@ export async function handleAppUninstalledWebhook(
     return true;
   });
   if (!cleaned) return;
-  console.log(`[SECURITY] App uninstalled for shop: ${shopDomain}`);
-  // Analytics is best-effort; it must never delay cleanup or webhook acknowledgement.
-  void Promise.allSettled([trackEvent(config, {
-    eventType: "SUBSCRIPTION_CANCEL",
-    source: "shopify",
-    shop: shopDomain,
-    metadata: {
-      trigger: "app_uninstalled_webhook",
-    },
-  }), trackRevenue(config, {
-    eventType: "CHURN",
-    shop: shopDomain,
-    externalId: `churn:shopify:${shopDomain}:app_uninstalled`,
-    metadata: {
-      trigger: "app_uninstalled_webhook",
-    },
-  })]);
+  console.log(`[SECURITY] App uninstalled`);
+  // Uninstallation is not proof of paid cancellation. Session deletion cascades measurements.
+
 }
 
 /**
@@ -102,7 +88,7 @@ export async function handleCustomersDataRequestWebhook(
 ): Promise<void> {
   const shopDomain = getAuthenticatedShopDomain(rawBody, headers, config.apiSecret);
 
-  console.log(`[SECURITY] Received CUSTOMERS_DATA_REQUEST for shop: ${shopDomain}`);
+  console.log(`[SECURITY] Received CUSTOMERS_DATA_REQUEST`);
   console.log(`[INFO] No customer personal data stored, no action required`);
 }
 
@@ -118,7 +104,7 @@ export async function handleCustomersRedactWebhook(
 ): Promise<void> {
   const shopDomain = getAuthenticatedShopDomain(rawBody, headers, config.apiSecret);
 
-  console.log(`[SECURITY] Received CUSTOMERS_REDACT for shop: ${shopDomain}`);
+  console.log(`[SECURITY] Received CUSTOMERS_REDACT`);
   console.log(`[INFO] No customer personal data stored, no action required`);
 }
 
@@ -137,12 +123,12 @@ export async function handleShopRedactWebhook(
 ): Promise<void> {
   const shopDomain = getAuthenticatedShopDomain(rawBody, headers, config.apiSecret);
 
-  console.log(`[SECURITY] Received SHOP_REDACT for shop: ${shopDomain}`);
-  console.log(`[INFO] Deleting all shop-specific session data for: ${shopDomain}`);
+  console.log(`[SECURITY] Received SHOP_REDACT`);
+  console.log(`[INFO] Deleting all shop-specific session data`);
   
   await withShopLifecycle(sessionStore,shopDomain,()=>deleteShopDataForShop(shopDomain, sessionStore, cleanupStores));
   
-  console.log(`[INFO] Shop data deletion completed for: ${shopDomain}`);
+  console.log(`[INFO] Shop data deletion completed`);
 }
 
 export async function deleteShopDataForShop(

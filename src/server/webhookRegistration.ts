@@ -57,5 +57,5 @@ export async function registerAppUninstalledWebhook(
     throw new Error("Shopify webhook registration did not return a subscription");
   }
 
-  console.log(`[SECURITY] Registered app/uninstalled webhook for shop: ${shop}`);
+  console.log(`[SECURITY] Registered app/uninstalled webhook`);
 }

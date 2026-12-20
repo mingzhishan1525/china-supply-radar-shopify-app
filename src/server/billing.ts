@@ -70,6 +70,7 @@ export function normalizeRequestedPlanCode(value: unknown): PaidPlanCode {
 }
 
 export type BillingStatus = {
+  createdAt?: string;
   test?: boolean;
   active: boolean;
   plan: PlanCode;
@@ -90,6 +91,7 @@ type ActiveSubscriptionsPayload = {
       status: string;
       currentPeriodEnd: string | null;
       test?: boolean;
+      createdAt?: string;
       lineItems: Array<{
         plan: {
           pricingDetails:
@@ -164,6 +166,7 @@ const ACTIVE_SUBSCRIPTIONS_QUERY = `#graphql
         name
         status
         currentPeriodEnd
+        createdAt
         test
         lineItems {
           plan {
@@ -262,6 +265,7 @@ export async function getBillingStatusForShop(
   const isActive = subscription.status === "ACTIVE";
 
   return {
+    ...(subscription.createdAt ? {createdAt:subscription.createdAt} : {}),
     ...(typeof subscription.test === "boolean" ? { test: subscription.test } : {}),
     active: isActive,
     plan: isActive ? planDef.code : "FREE",
@@ -345,6 +349,7 @@ export async function cancelProSubscription(
   shop: string,
   sessionStore: SessionStore,
   client?: ShopifyGraphqlClient,
+  onConfirmed?: (id:string, test?:boolean)=>Promise<void>,
 ): Promise<BillingStatus> {
   const admin = client || await createShopifyAdminClient(shop, sessionStore);
   const current = await getBillingStatusForShop(shop, sessionStore, admin);
@@ -362,6 +367,9 @@ export async function cancelProSubscription(
     throw new Error(errors.map((error) => error.message).join("; "));
   }
 
+  const cancelled=payload.appSubscriptionCancel.appSubscription;
+  if (cancelled?.status==="CANCELLED" && cancelled.id===current.subscriptionId)
+    await onConfirmed?.(cancelled.id,current.test);
   return getBillingStatusForShop(shop, sessionStore, admin);
 }
 

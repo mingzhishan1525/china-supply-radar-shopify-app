@@ -95,7 +95,8 @@ export async function handleOAuthCallback(
     ? { accessToken: exchanged }
     : exchanged;
 
-  await sessionStore.save({
+  const prior = await sessionStore.peek?.(shopDomain);
+  const saved = await sessionStore.save({
     shop: shopDomain,
     ...tokenSet,
     scope: tokenSet.scope || config.scopes.join(","),
@@ -103,15 +104,15 @@ export async function handleOAuthCallback(
 
   await registerUninstallWebhook(shopDomain, config.appUrl, sessionStore);
 
-  await trackInstallEvent(config, {
+  if (!prior?.isInstalled) await trackInstallEvent(config, {
     eventType: "INSTALL",
     source: "shopify",
     shop: shopDomain,
     metadata: {
-      trigger: "oauth_callback",
+      installed_at: saved.installedAt, trigger: "oauth_callback",
     },
   });
-  await trackRevenueInstallEvent(config, {
+  if (!prior?.isInstalled) await trackRevenueInstallEvent(config, {
     eventType: "INSTALL",
     shop: shopDomain,
     externalId: `install:shopify:${shopDomain}`,

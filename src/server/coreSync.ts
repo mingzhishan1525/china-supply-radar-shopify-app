@@ -1,4 +1,5 @@
 import type { PrismaClient, Prisma } from "@prisma/client";
+import { measure } from "./growthIntake.ts";
 import type { SessionStore } from "./sessionStore.ts";
 import {
   createShopifyAdminClient,
@@ -452,6 +453,7 @@ async function perform(
         { maxWait: 5000, timeout: 60000 },
       ),
     );
+    if(result.variantsUpdated>0) await measure(db,shop,installed,"first_sync_success");
     console.info("core_sync_success", {
       trigger,
       mode: rebuild ? "full" : "delta",

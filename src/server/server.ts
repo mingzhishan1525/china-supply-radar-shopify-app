@@ -1,3 +1,5 @@
+import { bindGrowthStore } from "./growthTracking.ts";
+import { expireEvents, webIntake } from "./growthIntake.ts";
 import {tick,pilot} from "./coreSync.ts";
 import { embeddedAppUrl } from "./billingReturn.ts";
 import { createServer } from "node:http";
@@ -24,6 +26,13 @@ const config = loadConfigOrExit();
 const stateStore = new MemoryOAuthStateStore();
 const { sessionStore, variantStore, supplyChainStore, aiUsageStore } = await createStores(config);
 const coreDb="$transaction" in supplyChainStore?supplyChainStore:undefined;
+const intake=coreDb && webIntake(coreDb);
+if(coreDb){
+  bindGrowthStore(config,coreDb);
+  const expire=()=>expireEvents(coreDb).catch(()=>console.warn("[growth] expiry failed"));
+  void expire();
+  setInterval(expire,3600000).unref();
+}
 if(coreDb&&process.env.CSR_PILOT_SHOPS){
  let busy=false
  const check=async()=>{if(busy)return;busy=true
@@ -37,6 +46,11 @@ const server = createServer(async (request, response) => {
   try {
     const requestUrl = new URL(request.url || "/", config.appUrl);
 
+    if (requestUrl.pathname === "/api/events") {
+      if (!intake) { response.writeHead(503); response.end(); return; }
+      await intake(request,response);
+      return;
+    }
     if (request.method === "OPTIONS" && requestUrl.pathname === "/api/extension/entitlement") {
       response.writeHead(204, extensionCorsHeaders());
       response.end();
@@ -135,7 +149,7 @@ const server = createServer(async (request, response) => {
           return;
         }
         // Failed cleanup must be retried by Shopify; never acknowledge data loss.
-        console.error(`[WEBHOOK_ERROR] ${message}`, webhookError);
+        console.error("[WEBHOOK_ERROR] delivery failed");
         response.writeHead(503);
         response.end("Retry webhook delivery");
         return;

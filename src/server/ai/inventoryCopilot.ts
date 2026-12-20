@@ -85,6 +85,7 @@ export class AiCopilotError extends Error {
 }
 
 export type AiCopilotDeps = {
+  onRequest?:()=>Promise<void>;
   config: AppConfig;
   prisma: VariantSnapshotPrismaClient;
   supplyChain: SupplyChainClient;
@@ -201,6 +202,7 @@ export async function runAiInventoryCopilot(
   const messages = buildCopilotMessages(feature, sanitized, entitlements.aiBatchPurchasePlan);
   const runner = deps.completionRunner || callAimarchChatCompletion;
 
+  await deps.onRequest?.();
   let completion: AimarchCompletionResult;
   try {
     completion = await runner(clientConfig, {

@@ -10,11 +10,11 @@ const exchanges = new WeakMap<SessionStore, Map<string, Promise<ShopSession>>>()
 export async function authenticateShopRequest(shop: string, header: string | null | undefined, config: AppConfig, store: SessionStore) {
   const token = header?.match(/^Bearer\s+(.+)$/i)?.[1];
   if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop)) {
-    console.warn("[session-token] invalid_shop_format", { shop });
+    console.warn("[session-token] invalid_shop_format");
     throw new ShopifyTokenError("invalid_session_token", 401);
   }
   if (!token) {
-    console.warn("[session-token] missing_bearer_header", { shop });
+    console.warn("[session-token] missing_bearer_header");
     throw new ShopifyTokenError("invalid_session_token", 401);
   }
   if (!verifyShopifySessionToken(token, shop, config)) {

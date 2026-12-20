@@ -34,6 +34,7 @@ import {
   type AiCopilotDeps,
 } from "./ai/inventoryCopilot.ts";
 import { MemoryAiUsageStore, type AiUsageStore } from "./ai/usageStore.ts";
+import { measure } from "./growthIntake.ts";
 import { trackGrowthEvent } from "./growthTracking.ts";
 import { trackRevenueEvent } from "./revenueTracking.ts";
 import {
@@ -149,6 +150,9 @@ export async function handleApiRequest(
       // Attribute only Shopify-verified subscriptions from an authenticated call.
       // Stable external IDs let Revenue OS deduplicate repeated status reads.
       if (billing.subscribed && billing.subscriptionId && deps.config) {
+        if (billing.status==="ACTIVE" && billing.createdAt && billing.priceAmount && billing.priceAmount>0)
+          await measure(deps.coreDb,session.shop,session.installedAt,"subscription_started",
+            billing.subscriptionId,billing.test,new Date(billing.createdAt));
         void trackRevenueEvent(deps.config, {
           eventType: "SUBSCRIPTION", shop: session.shop,
           amount: billing.test ? 0 : (billing.priceAmount || deps.config.revenueOsPlanAmount),
@@ -254,7 +258,8 @@ export async function handleApiRequest(
         status: 200,
         body: {
           shop: session.shop,
-          billing: await cancelProSubscription(session.shop, deps.sessionStore),
+          billing: await cancelProSubscription(session.shop, deps.sessionStore, undefined, (id,test)=>
+            measure(deps.coreDb,session.shop,session.installedAt,"subscription_cancelled",id,test)),
         },
       };
     }
@@ -322,6 +327,8 @@ export async function handleApiRequest(
         prisma: deps.supplyChain,
         windowDays,
       });
+      if (result.variantsUpdated>0)
+        await measure(deps.coreDb,session.shop,session.installedAt,"first_sync_success");
 
       return {
         status: 200,
@@ -519,6 +526,7 @@ export async function handleApiRequest(
             source: "shopify",
             shop: session.shop,
             metadata: {
+              installed_at:session.installedAt,
               event_id: externalEventId,
               ...activationMetadata,
             },
@@ -566,14 +574,17 @@ export async function handleApiRequest(
       const entitlements = await getEntitlements(session.shop, deps);
       if(deps.coreDb&&pilot(session.shop)&&(await syncStatus(deps.coreDb,session.shop)).stale)throw new ApiError("stale","Sync before running a diagnosis.",409)
       const feature = path === "/api/ai/weekly-brief" ? "weekly_brief" : "inventory_diagnosis";
+      const requestId=crypto.randomUUID();
       const response = await runAiInventoryCopilot(session.shop, feature, entitlements, {
         config: deps.config,
         prisma: deps.prisma,
         supplyChain: deps.supplyChain,
         aiUsageStore: deps.aiUsageStore || fallbackMemoryAiUsageStore,
         completionRunner: deps.aiCompletionRunner,
+        onRequest:()=>measure(deps.coreDb,session.shop,session.installedAt,"ai_analysis_requested",requestId),
       });
 
+      await measure(deps.coreDb,session.shop,session.installedAt,"ai_analysis_success",requestId);
       return { status: 200, body: { shop: session.shop, ...response } };
     }
 

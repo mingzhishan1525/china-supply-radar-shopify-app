@@ -20,6 +20,7 @@ model Shop {
 }
 
 model ShopSession {
+  measurements GrowthEvent[]
   id                    String    @id @default(cuid())
   shop                  String    @unique
   accessTokenEncrypted  String
@@ -215,4 +216,22 @@ model InventoryObservation {
 
   @@id([shop, shopifyVariantId, observedAt])
   @@index([shop, observedAt])
+}
+
+// Web events have no visitor identifier. App events are deleted with the installation.
+model GrowthEvent {
+  id             String   @id
+  eventType      String
+  eventTimestamp DateTime @default(now())
+  utmSource      String?
+  utmMedium      String?
+  utmCampaign    String?
+  landingPath    String?
+  referrerOrigin String?
+  isTest         Boolean?
+  installationId String?
+  installation   ShopSession? @relation(fields: [installationId], references: [id], onDelete: Cascade)
+
+  @@index([eventTimestamp])
+  @@index([installationId])
 }

@@ -81,8 +81,7 @@ export async function trackRevenueEvent(
   } catch (error) {
     console.warn("[revenue-tracking] failed to send Shopify event", {
       eventType: payload.eventType,
-      shop: payload.shop,
-      error: error instanceof Error ? error.message : String(error),
+      error: error instanceof Error ? error.name : "unknown",
     });
   }
 }
