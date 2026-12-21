@@ -5,12 +5,13 @@ import { createHash } from "node:crypto";
 const site = "https://chinasupplyradar.com";
 const webTypes = new Set(["landing_view","app_store_cta_click","app_store_redirect"]);
 const sources = new Map([
-  ["shopify-community","forum"],["pitchwall","directory"],["shopify-app-store","marketplace"],
+  ["shopify-community","forum"],["shopify_community","forum"],["agency_outreach","email"],
+  ["pitchwall","directory"],["shopify-app-store","marketplace"],
   ["newsletter","email"],["blog","internal"]
 ]);
 const origins = new Set(["https://community.shopify.com","https://pitchwall.com","https://pitchwall.co",
   "https://apps.shopify.com","https://www.google.com","https://www.bing.com"]);
-const campaign = /^(?:cny2027|stocky-migration|csr|reorder-calculator|stocky|supplier-migration-kit)-20\d\d(?:0[1-9]|1[0-2])$/;
+const campaign = /^(?:growth_engine_v1|(?:cny2027|stocky-migration|csr|reorder-calculator|stocky|supplier-migration-kit)-20\d\d(?:0[1-9]|1[0-2]))$/;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const fields = ["event_id","event_type","utm_source","utm_medium","utm_campaign","landing_path","referrer_origin","is_test"];
 // Deliberately exact. Never store arbitrary paths or search parameters.
