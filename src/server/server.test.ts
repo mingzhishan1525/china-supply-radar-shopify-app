@@ -518,9 +518,12 @@ describe("Shopify Billing", () => {
     assert.equal(active.subscribed, true);
     assert.equal(active.planName, "China Supply Radar Pro");
     assert.equal(active.status, "ACTIVE");
+    assert.equal(active.plan, "PRO");
+    assert.equal(active.priceAmount, 29);
+    assert.equal(entitlementsFromBilling(active).aiBatchPurchasePlan, true);
   });
 
-  it("creates a $29 monthly Shopify Billing approval URL", async () => {
+  it("creates a $9.99 monthly AI Pro Shopify Billing approval URL", async () => {
     const sessionStore = new MemorySessionStore(config.encryptionSecret);
     let variables: Record<string, unknown> | undefined;
     const client: ShopifyGraphqlClient = {
@@ -547,6 +550,7 @@ describe("Shopify Billing", () => {
       config,
       sessionStore,
       client,
+      "AI_PRO",
     );
     const lineItems = variables?.lineItems as Array<{
       plan: {
@@ -558,9 +562,9 @@ describe("Shopify Billing", () => {
     }>;
 
     assert.equal(confirmationUrl, "https://demo-store.myshopify.com/admin/charges/approve");
-    assert.equal(variables?.name, "China Supply Radar Pro");
+    assert.equal(variables?.name, "China Supply Radar AI Pro");
     assert.equal(variables?.returnUrl, "https://app.example.com/billing/return?shop=demo-store.myshopify.com");
-    assert.equal(lineItems[0].plan.appRecurringPricingDetails.price.amount, 29);
+    assert.equal(lineItems[0].plan.appRecurringPricingDetails.price.amount, 9.99);
     assert.equal(lineItems[0].plan.appRecurringPricingDetails.price.currencyCode, "USD");
     assert.equal(lineItems[0].plan.appRecurringPricingDetails.interval, "EVERY_30_DAYS");
   });
@@ -628,7 +632,7 @@ describe("Shopify Billing", () => {
     };
 
     await assert.rejects(
-      createProSubscriptionApprovalUrl("demo-store.myshopify.com", config, sessionStore, client),
+      createProSubscriptionApprovalUrl("demo-store.myshopify.com", config, sessionStore, client, "AI_PRO"),
       (error) =>
         error instanceof BillingConfigurationError &&
         error.message.includes(APP_MANAGED_BILLING_FIX),

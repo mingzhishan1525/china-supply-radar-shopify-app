@@ -5,6 +5,7 @@ import { authenticateShopRequest } from "./requestAuth.ts";
 import { ShopifyTokenError } from "./tokenErrors.ts";
 import {
   BillingConfigurationError,
+  SubscriptionRequestError,
   cancelProSubscription,
   createSubscriptionApprovalUrl,
   getBillingStatusForShop,
@@ -221,6 +222,7 @@ export async function handleApiRequest(
       if (!deps.config) {
         throw new ApiError("missing_config", "Billing requires app configuration", 500);
       }
+      if (query.has("plan")) throw new ApiError("invalid_plan", "Specify the plan in the request body only.", 400);
       const requestedPlan = normalizeRequestedPlanCode((body as Record<string, unknown>)?.plan);
       const planDef = PAID_PLANS[requestedPlan];
       await trackGrowthEvent(deps.config, {
@@ -612,7 +614,7 @@ export async function handleApiRequest(
       };
     }
 
-    if (error instanceof BillingConfigurationError) {
+    if (error instanceof BillingConfigurationError || error instanceof SubscriptionRequestError) {
       return {
         status: error.status,
         body: errorBody(error.code, error.message),

@@ -58,15 +58,32 @@ export function isShopifyBillingTestMode(
   return env.SHOPIFY_BILLING_TEST === "1";
 }
 
-export function normalizeRequestedPlanCode(value: unknown): PaidPlanCode {
-  if (typeof value !== "string") {
-    return "AI_PRO";
+export class SubscriptionRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(legacy: boolean) {
+    super(legacy
+      ? "Legacy Pro is closed to new purchases. Contact support to verify historical rights. Existing subscriptions are unchanged."
+      : "Unsupported subscription plan.");
+    this.status = legacy ? 403 : 400;
+    this.code = legacy ? "legacy_purchase_restricted" : "invalid_plan";
   }
-  const normalized = value.trim().toUpperCase();
-  if (normalized === "AI_PRO" || normalized === "AI_BUSINESS" || normalized === "PRO") {
-    return normalized;
+}
+
+// Only new approvals pass through this gate. Shopify renews existing contracts.
+// An old installation, cancellation or expired offer cannot authorize repurchase.
+function requirePurchasablePlan(plan: unknown): asserts plan is "AI_PRO" | "AI_BUSINESS" {
+  if (plan !== "AI_PRO" && plan !== "AI_BUSINESS") {
+    throw new SubscriptionRequestError(plan === "PRO");
   }
-  return "AI_PRO";
+}
+
+export function normalizeRequestedPlanCode(value: unknown) {
+  const normalized = value === undefined ? "AI_PRO"
+    : typeof value === "string" ? value.trim().toUpperCase() : null;
+  requirePurchasablePlan(normalized);
+  return normalized;
 }
 
 export type BillingStatus = {
@@ -286,6 +303,7 @@ export async function createSubscriptionApprovalUrl(
   sessionStore: SessionStore,
   client?: ShopifyGraphqlClient,
 ): Promise<string> {
+  requirePurchasablePlan(planCode);
   const planDef = PAID_PLANS[planCode];
   const admin = client || await createShopifyAdminClient(shop, sessionStore);
   const returnUrl = `${config.appUrl}/billing/return?shop=${encodeURIComponent(shop)}`;

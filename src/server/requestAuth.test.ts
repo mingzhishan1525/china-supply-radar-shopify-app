@@ -6,6 +6,7 @@ import { authenticateShopRequest } from "./requestAuth.ts";
 import { MemorySessionStore } from "./sessionStore.ts";
 import { ShopifyTokenError } from "./tokenErrors.ts";
 import { createShopifyAdminClient } from "../shopify/adminClient.ts";
+import { createProSubscriptionApprovalUrl, createSubscriptionApprovalUrl, SubscriptionRequestError } from "./billing.ts";
 import { handleApiRequest } from "./api.ts";
 import { MemoryVariantSnapshotStore } from "./variantSnapshotStore.ts";
 import { MemorySupplyChainStore } from "./memorySupplyChainStore.ts";
@@ -135,4 +136,71 @@ it("defaults to no framing without shop context, even with a host or ambiguous l
     query.append(key, "duplicate");
     assert.equal(policy(query), denied);
   }
+});
+
+for (const route of ["/api/billing/create", "/api/billing/subscribe"]) {
+  it(`blocks legacy approvals on ${route} before tracking or billing, including old installs`, async () => {
+    const sessionStore = await installed();
+    const deps = {
+      config: { ...config, growthEngineApiUrl: "https://growth.example" },
+      sessionStore, authorizationHeader: header(),
+      prisma: new MemoryVariantSnapshotStore(), supplyChain: new MemorySupplyChainStore(),
+    };
+    const original = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; throw new Error("unexpected network"); };
+    try {
+      for (const installedAt of [new Date().toISOString(), "2025-01-01T00:00:00Z"]) {
+        await sessionStore.save({ shop, installedAt, scope: "read_products", accessToken: "offline" });
+        for (const plan of ["PRO", " pro ", "Pro", "LEGACY_PRO", ["PRO"], null]) {
+          const response = await handleApiRequest("POST", route, new URLSearchParams({ shop }), deps,
+            { plan, legacyEligible: true, test: true, price: 29, status: "ACTIVE" });
+          const legacy = typeof plan === "string" && plan.trim().toUpperCase() === "PRO";
+          assert.equal(response.status, legacy ? 403 : 400);
+          assert.equal((response.body as {error:string}).error, legacy ? "legacy_purchase_restricted" : "invalid_plan");
+          assert.ok(!("confirmationUrl" in (response.body as object)));
+        }
+      }
+      const query = new URLSearchParams({ shop, plan: "PRO" });
+      assert.equal((await handleApiRequest("POST", route, query, deps)).status, 400);
+      for (const target of [shop, "another.myshopify.com"]) {
+        const response = await handleApiRequest("POST", route, new URLSearchParams({ shop: target }),
+          { ...deps, authorizationHeader: target === shop ? null : header() }, {plan:"PRO"});
+        assert.equal(response.status, 401);
+      }
+      assert.equal(calls, 0);
+    } finally { globalThis.fetch = original; }
+  });
+}
+
+it("rejects direct legacy helper calls including the implicit legacy default", async () => {
+  const store = await installed();
+  const client = {shop, graphql: async () => { throw new Error("unexpected Shopify request"); }};
+  await assert.rejects(createSubscriptionApprovalUrl(shop, "PRO", config, store, client), SubscriptionRequestError);
+  await assert.rejects(createProSubscriptionApprovalUrl(shop, config, store, client), SubscriptionRequestError);
+});
+
+it("keeps both public AI prices and ignores client-supplied pricing", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const [plan, amount] of [["AI_PRO", 9.99], ["AI_BUSINESS", 29.99]] as const) {
+      let seen: {test:boolean; lineItems:{plan:{appRecurringPricingDetails:{price:unknown}}}[]} | undefined;
+      globalThis.fetch = async (_, init) => {
+        const {query, variables} = JSON.parse(String(init?.body));
+        if (query.includes("BillingShopPlan")) return Response.json({data:{shop:{plan:{partnerDevelopment:true}}}});
+        assert.ok(query.includes("appSubscriptionCreate"));
+        seen = variables;
+        return Response.json({data:{appSubscriptionCreate:{confirmationUrl:"https://example.com/test",userErrors:[]}}});
+      };
+      const result = await handleApiRequest("POST", "/api/billing/create", new URLSearchParams({shop}), {
+        config, sessionStore: await installed(), authorizationHeader: header(),
+        prisma: new MemoryVariantSnapshotStore(), supplyChain: new MemorySupplyChainStore(),
+      }, {plan, price:29, name:"China Supply Radar Pro"});
+      assert.equal(result.status, 200);
+      const sent = seen;
+      assert.ok(sent);
+      assert.equal(sent.test, true);
+      assert.deepEqual(sent.lineItems[0].plan.appRecurringPricingDetails.price, {amount, currencyCode:"USD"});
+    }
+  } finally { globalThis.fetch = original; }
 });

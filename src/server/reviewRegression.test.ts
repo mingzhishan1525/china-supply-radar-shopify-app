@@ -87,7 +87,7 @@ it("uses test charges only for verified development stores or explicit test envi
   await createProSubscriptionApprovalUrl(shop,config,new MemorySessionStore(),{shop,graphql:async<T>(query:string,vars?:Record<string,unknown>)=>{
    if(query.includes("BillingShopPlan"))return{shop:{plan:{partnerDevelopment:dev}}}as T;
    testFlag=vars?.test;return{appSubscriptionCreate:{confirmationUrl:"https://example.com/approve",appSubscription:{id:"1",status:"PENDING"},userErrors:[]}}as T;
-  }});assert.equal(testFlag,dev);
+  }},"AI_BUSINESS");assert.equal(testFlag,dev);
  }}finally{if(saved===undefined)delete process.env.SHOPIFY_BILLING_TEST;else process.env.SHOPIFY_BILLING_TEST=saved;}
  assert.equal(embeddedAppUrl(shop,config),`https://${shop}/admin/apps/key`);
  assert.throws(()=>embeddedAppUrl("evil.example",config));
