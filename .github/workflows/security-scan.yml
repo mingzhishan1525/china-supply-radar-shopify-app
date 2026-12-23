@@ -1,0 +1,145 @@
+# AIMARCH_SECURITY_REMEDIATION_002 隔离验证工作流（禁止未经 Owner 确认合入 main）
+# 安全护栏：
+# - 顶层最小权限 GITHUB_TOKEN: contents: read，persist-credentials: false
+# - 禁止 pull_request / pull_request_target，杜绝执行未信任第三方 PR 代码
+# - 零生产密钥传入、零自动修复、零自动部署
+# - 全部 Action 固定官方 40 位 Commit SHA，工具版本显式固定
+# - 公开仓 CSR 享 GitHub Actions 免费无限分钟数
+
+name: security-scan
+
+on:
+  push:
+    branches:
+      - main
+      - 'security/**'
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  npm-audit:
+    name: npm audit (gate critical=0, non-prisma high=0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run npm audit gate (preserving Prisma 6.19.3)
+        run: |
+          npm audit --json > /tmp/npm-audit.json || true
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync("/tmp/npm-audit.json", "utf8"));
+            const meta = (data.metadata && data.metadata.vulnerabilities) || {};
+            const vulns = data.vulnerabilities || {};
+            const allowlistedPrismaCli = new Set(["prisma", "@prisma/config", "deepmerge-ts", "effect"]);
+            const unexpectedHigh = [];
+            const critical = [];
+            for (const [name, info] of Object.entries(vulns)) {
+              if (info.severity === "critical") critical.push(name);
+              if (info.severity === "high" && !allowlistedPrismaCli.has(name)) unexpectedHigh.push(name);
+            }
+            console.log("NPM_AUDIT_SUMMARY:", JSON.stringify(meta));
+            console.log("REMAINING_ALLOWLISTED_PRISMA_CLI:", Object.keys(vulns).filter(n => allowlistedPrismaCli.has(n)).sort());
+            if (critical.length > 0 || unexpectedHigh.length > 0) {
+              console.error("GATE_FAILED critical:", critical, "unexpectedHigh:", unexpectedHigh);
+              process.exit(1);
+            }
+            console.log("NPM_AUDIT_GATE_PASS");
+          '
+
+  gitleaks:
+    name: Gitleaks secret scan (redacted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository (full history, read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run Gitleaks (personal account, built-in --redact)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: '8.30.1'
+          GITLEAKS_ENABLE_COMMENTS: 'false'
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
+
+  trivy:
+    name: Trivy FS scan (secret/misconfig/vuln)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trivy secret and misconfig gate (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: 'v0.70.0'
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'secret,misconfig'
+          severity: 'CRITICAL,HIGH'
+          hide-progress: true
+          format: 'table'
+          exit-code: '1'
+      - name: Trivy vulnerability gate (CRITICAL, unfixed ignored)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: 'v0.70.0'
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln'
+          severity: 'CRITICAL'
+          ignore-unfixed: true
+          hide-progress: true
+          format: 'table'
+          exit-code: '1'
+      - name: Trivy HIGH vulnerability report (non-blocking for retained Prisma 6.19.3)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: 'v0.70.0'
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln'
+          severity: 'HIGH'
+          ignore-unfixed: true
+          hide-progress: true
+          format: 'table'
+          exit-code: '0'
+
+  semgrep:
+    name: Semgrep SAST (pinned immutable digest, read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      # Official Docker Hub digest for semgrep/semgrep:1.190.0 (verified in Run 51266762457)
+      image: docker.io/semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Semgrep read-only static analysis
+        run: >-
+          semgrep scan
+          --config p/typescript
+          --config p/javascript
+          --config p/security-audit
+          --metrics=off
+          --quiet
