@@ -97,6 +97,7 @@ jobs:
           format: 'table'
           exit-code: '1'
       - name: Trivy vulnerability gate (CRITICAL, unfixed ignored)
+        if: always()
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: 'v0.70.0'
@@ -109,6 +110,7 @@ jobs:
           format: 'table'
           exit-code: '1'
       - name: Trivy HIGH vulnerability report (non-blocking for retained Prisma 6.19.3)
+        if: always()
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: 'v0.70.0'
@@ -122,18 +124,22 @@ jobs:
           exit-code: '0'
 
   semgrep:
-    name: Semgrep SAST (resolve official digest & read-only scan)
+    name: Semgrep SAST (pinned immutable digest, read-only)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    container:
+      # Official Docker Hub digest for semgrep/semgrep:1.190.0 (verified in Run 51266762457)
+      image: docker.io/semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Pull official Semgrep image and print immutable digest
-        run: |
-          docker pull docker.io/semgrep/semgrep:1.190.0
-          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/semgrep/semgrep:1.190.0)
-          echo "OFFICIAL_SEMGREP_DIGEST=${DIGEST}"
-          docker run --rm -v "${{ github.workspace }}:/src:ro" -w /src "${DIGEST}" \
-            semgrep scan --config p/typescript --config p/javascript --config p/security-audit --metrics=off --quiet
+      - name: Run Semgrep read-only static analysis
+        run: >-
+          semgrep scan
+          --config p/typescript
+          --config p/javascript
+          --config p/security-audit
+          --metrics=off
+          --quiet
