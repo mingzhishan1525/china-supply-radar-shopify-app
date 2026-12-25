@@ -202,15 +202,16 @@ describe("Track E — First-value activation end-to-end & edge cases", () => {
 
       try {
         // 1-2. Real merchant opens app (deduped in 30m window, NOT tied to product snapshots)
-        const open1 = await handleApiRequest("POST", "/api/app-events/opened", new URLSearchParams({ shop: realShop }), makeDeps(db, realShop), { source: "embedded_app", embedded: true, path: "/" });
-        const open2 = await handleApiRequest("POST", "/api/app-events/opened", new URLSearchParams({ shop: realShop }), makeDeps(db, realShop), { source: "embedded_app", embedded: true, path: "/" });
+        // Client-supplied isTest must be completely ignored; server rule is the sole source of truth.
+        const open1 = await handleApiRequest("POST", "/api/app-events/opened", new URLSearchParams({ shop: realShop }), makeDeps(db, realShop), { source: "embedded_app", embedded: true, path: "/", isTest: true });
+        const open2 = await handleApiRequest("POST", "/api/app-events/opened", new URLSearchParams({ shop: realShop }), makeDeps(db, realShop), { source: "embedded_app", embedded: true, path: "/", isTest: true });
         assert.equal(open1.status, 202);
         assert.equal((open1.body as { isTest: boolean; deduplicated: boolean }).isTest, false);
         assert.equal((open1.body as { deduplicated: boolean }).deduplicated, false);
         assert.equal((open2.body as { deduplicated: boolean }).deduplicated, true);
 
-        // Test shop also records app_opened tagged isTest=true
-        const testOpen = await handleApiRequest("POST", "/api/app-events/opened", new URLSearchParams({ shop: testShop }), makeDeps(db, testShop));
+        // Test shop also records app_opened tagged isTest=true even if client spoofs isTest=false
+        const testOpen = await handleApiRequest("POST", "/api/app-events/opened", new URLSearchParams({ shop: testShop }), makeDeps(db, testShop), { isTest: false });
         assert.equal(testOpen.status, 202);
         assert.equal((testOpen.body as { isTest: boolean }).isTest, true);
 

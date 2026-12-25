@@ -435,6 +435,23 @@ export async function handleApiRequest(
       const activationStore = resolveActivationEventStore(deps);
       if (deps.coreDb && pilot(session.shop)) {
         if (windowDays !== 30) throw new ApiError("unsupported_window", "This pilot uses the 30-day window.", 400);
+        if (mode === "auto") {
+          const existingVelocity = await deps.coreDb.salesVelocity.findMany({ where: { shop: session.shop } });
+          if (existingVelocity.some((row) => row.windowDays === 30)) {
+            return {
+              status: 200,
+              body: {
+                skipped: true,
+                autoTriggered: true,
+                reason: "already_synced",
+                hasOrders: existingVelocity.some((row) => row.windowDays === 30 && row.unitsSold > 0),
+                ordersScanned: 0,
+                variantsUpdated: 0,
+                windowDays,
+              },
+            };
+          }
+        }
         const result = await runSync(deps.coreDb, deps.sessionStore, session.shop, "manual");
         await recordActivationEventSafely(activationStore, {
           session,
