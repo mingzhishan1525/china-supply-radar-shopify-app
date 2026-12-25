@@ -153,8 +153,14 @@ model AppEvent {
   eventName    String
   entityType   String?
   entityId     String?
+  dedupeKey    String?
+  isTest       Boolean  @default(false)
   metadataJson String?
   createdAt    DateTime @default(now())
+
+  @@unique([shopId, dedupeKey])
+  @@index([shopId, eventName, createdAt])
+  @@index([eventName, isTest, createdAt])
 }
 
 model AiUsageLog {

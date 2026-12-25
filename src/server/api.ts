@@ -64,12 +64,29 @@ export type ApiResponse = {
   body: unknown;
 };
 
+import {
+  buildAppOpenedDedupeKey,
+  buildLeadTimeConfiguredDedupeKey,
+  buildOncePerInstallDedupeKey,
+  buildSyncCompletedDedupeKey,
+  PrismaActivationEventStore,
+  recordActivationEventSafely,
+  type ActivationEventStore,
+} from "./activationEvents.ts";
+import {
+  getOrderSyncStatusForShop,
+  listSyncRunsForShop,
+  runAutoOrderSyncForShop,
+  runCoordinatedProductSync,
+  runManualOrderSyncForShop,
+} from "./syncCoordinator.ts";
 import {compareObserved} from "./observed.ts"
 import {transactKit,KitError} from "./supplierKit.ts";
 import {runSync,syncStatus,pilot} from "./coreSync.ts";
 import type {PrismaClient} from "@prisma/client";
 export type ApiDeps = {
   coreDb?:PrismaClient;
+  activationEvents?: ActivationEventStore;
   sessionStore: SessionStore;
   prisma: VariantSnapshotPrismaClient;
   supplyChain: SupplyChainClient;
@@ -81,6 +98,12 @@ export type ApiDeps = {
 };
 
 const fallbackMemoryAiUsageStore = new MemoryAiUsageStore();
+
+function resolveActivationEventStore(deps: ApiDeps): ActivationEventStore | undefined {
+  if (deps.activationEvents) return deps.activationEvents;
+  if (deps.coreDb) return new PrismaActivationEventStore(deps.coreDb);
+  return undefined;
+}
 
 export async function handleApiRequest(
   method: string,
@@ -123,12 +146,64 @@ export async function handleApiRequest(
       return {status:200,body:await transactKit(deps.coreDb,session.shop,session.installedAt,body as Parameters<typeof transactKit>[3],{...ent,allowed})}
     }
     if(deps.coreDb&&path==="/api/core/status"&&method==="GET"){
-      const {shop}=await requireInstalledShop(query,deps)
+      const session=await requireInstalledShop(query,deps)
+      const {shop}=session
       if(pilot(shop))return {status:200,body:{enabled:true,...await syncStatus(deps.coreDb,shop)}}
       const velocity=await deps.coreDb.salesVelocity.findFirst({where:{shop,windowDays:30},orderBy:{calculatedTo:"asc"}})
       const product=await deps.coreDb.variantSnapshot.findFirst({where:{shop},orderBy:{syncedAt:"asc"}})
       const asOf=velocity&&product?new Date(Math.min(+product.syncedAt,+velocity.calculatedTo)):null
-      return {status:200,body:{enabled:false,state:"MANUAL",asOf,stale:!asOf||Date.now()-+asOf>36*3600000}}
+      const orderSync=await getOrderSyncStatusForShop(shop,session.scope,deps.coreDb)
+      return {status:200,body:{enabled:false,state:"MANUAL",asOf,stale:!asOf||Date.now()-+asOf>36*3600000,...orderSync}}
+    }
+    if(path==="/api/core/status"&&method==="GET"){
+      const session=await requireInstalledShop(query,deps)
+      const orderSync=await getOrderSyncStatusForShop(session.shop,session.scope,deps.coreDb)
+      const velocities=await listSalesVelocityForShop(session.shop,deps.supplyChain)
+      const products=await listVariantSnapshotsForShop(session.shop,deps.prisma)
+      const latestVel=velocities.filter(v=>v.windowDays===30).map(v=>Date.parse(String(v.calculatedTo))).sort((a,b)=>a-b)[0]
+      const latestProd=products.map(p=>p.syncedAt?Date.parse(String(p.syncedAt)):NaN).filter(Number.isFinite).sort((a,b)=>a-b)[0]
+      const asOf=latestVel&&latestProd?new Date(Math.min(latestVel,latestProd)).toISOString():null
+      return {status:200,body:{enabled:false,state:"MANUAL",asOf,stale:!asOf||Date.now()-Date.parse(asOf)>36*3600000,...orderSync}}
+    }
+    if (method === "POST" && path === "/api/app-events/opened") {
+      const session = await requireInstalledShop(query, deps);
+      const activationStore = resolveActivationEventStore(deps);
+      const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+      const source = typeof input.source === "string" ? input.source.slice(0, 64) : "embedded_app";
+      const embedded = typeof input.embedded === "boolean" ? input.embedded : true;
+      const clientPath = typeof input.path === "string" ? input.path.slice(0, 128) : "/";
+      const recorded = await recordActivationEventSafely(activationStore, {
+        session,
+        eventName: "app_opened",
+        dedupeKey: buildAppOpenedDedupeKey(session.installedAt),
+        entityType: "shop",
+        entityId: session.shop,
+        metadata: { source, embedded, path: clientPath },
+      });
+      return {
+        status: 202,
+        body: {
+          accepted: true,
+          recorded: Boolean(recorded),
+          deduplicated: recorded?.deduplicated ?? false,
+          isTest: recorded?.isTest ?? null,
+        },
+      };
+    }
+    if (method === "GET" && path === "/api/app-events") {
+      const session = await requireInstalledShop(query, deps);
+      const activationStore = resolveActivationEventStore(deps);
+      const excludeTest = query.get("excludeTest") === "1" || query.get("excludeTest") === "true";
+      const events = activationStore
+        ? await activationStore.listForShop(session.shop, { excludeTest })
+        : [];
+      return {
+        status: 200,
+        body: {
+          shop: session.shop,
+          events,
+        },
+      };
     }
     if (method === "GET" && path === "/api/shop") {
       const session = await requireInstalledShop(query, deps);
@@ -306,10 +381,46 @@ export async function handleApiRequest(
       };
     }
 
+    if (method === "GET" && path === "/api/sync/runs") {
+      const session = await requireInstalledShop(query, deps);
+      const runs = await listSyncRunsForShop(session.shop, deps.coreDb);
+      return {
+        status: 200,
+        body: {
+          shop: session.shop,
+          runs,
+        },
+      };
+    }
+
     if (method === "POST" && path === "/api/sync/products") {
       const session = await requireInstalledShop(query, deps);
-      if(deps.coreDb&&pilot(session.shop))return {status:200,body:await runSync(deps.coreDb,deps.sessionStore,session.shop,"manual")}
-      const result = await syncProductsForShop(session.shop, deps);
+      const trigger: "auto" | "manual" = query.get("mode") === "auto" ? "auto" : "manual";
+      const activationStore = resolveActivationEventStore(deps);
+      if (deps.coreDb && pilot(session.shop)) {
+        const result = await runSync(deps.coreDb, deps.sessionStore, session.shop, "manual");
+        await recordActivationEventSafely(activationStore, {
+          session,
+          eventName: "product_sync_completed",
+          dedupeKey: buildSyncCompletedDedupeKey("product_sync_completed", session.installedAt, trigger),
+          entityType: "product_sync",
+          metadata: { trigger, syncedCount: result.syncedCount },
+        });
+        return { status: 200, body: result };
+      }
+      const result = await runCoordinatedProductSync(session.shop, {
+        sessionStore: deps.sessionStore,
+        prisma: deps.prisma,
+        coreDb: deps.coreDb,
+        trigger: trigger === "auto" ? "auto_products" : "manual_products",
+      });
+      await recordActivationEventSafely(activationStore, {
+        session,
+        eventName: "product_sync_completed",
+        dedupeKey: buildSyncCompletedDedupeKey("product_sync_completed", session.installedAt, trigger),
+        entityType: "product_sync",
+        metadata: { trigger, syncedCount: result.syncedCount },
+      });
 
       return {
         status: 200,
@@ -320,21 +431,95 @@ export async function handleApiRequest(
     if (method === "POST" && path === "/api/sync/orders") {
       const session = await requireInstalledShop(query, deps);
       const windowDays = parseWindowDays(query.get("windowDays"));
-      if(deps.coreDb&&pilot(session.shop)){
-        if(windowDays!==30)throw new ApiError("unsupported_window","This pilot uses the 30-day window.",400)
-        return {status:200,body:await runSync(deps.coreDb,deps.sessionStore,session.shop,"manual")}
+      const mode = query.get("mode") === "auto" ? "auto" : "manual";
+      const activationStore = resolveActivationEventStore(deps);
+      if (deps.coreDb && pilot(session.shop)) {
+        if (windowDays !== 30) throw new ApiError("unsupported_window", "This pilot uses the 30-day window.", 400);
+        if (mode === "auto") {
+          const existingVelocity = await deps.coreDb.salesVelocity.findMany({ where: { shop: session.shop } });
+          if (existingVelocity.some((row) => row.windowDays === 30)) {
+            return {
+              status: 200,
+              body: {
+                skipped: true,
+                autoTriggered: true,
+                reason: "already_synced",
+                hasOrders: existingVelocity.some((row) => row.windowDays === 30 && row.unitsSold > 0),
+                ordersScanned: 0,
+                variantsUpdated: 0,
+                windowDays,
+              },
+            };
+          }
+        }
+        const result = await runSync(deps.coreDb, deps.sessionStore, session.shop, "manual");
+        await recordActivationEventSafely(activationStore, {
+          session,
+          eventName: "order_sync_completed",
+          dedupeKey: buildSyncCompletedDedupeKey("order_sync_completed", session.installedAt, mode),
+          entityType: "order_sync",
+          metadata: { trigger: mode, ordersScanned: result.ordersScanned, variantsUpdated: result.variantsUpdated, windowDays },
+        });
+        return { status: 200, body: result };
       }
-      const result = await syncOrdersAndSalesVelocityForShop(session.shop, {
+      if (mode === "auto") {
+        const result = await runAutoOrderSyncForShop(session.shop, {
+          sessionStore: deps.sessionStore,
+          supplyChain: deps.supplyChain,
+          coreDb: deps.coreDb,
+          windowDays,
+        });
+        if (!result.skipped) {
+          if (result.variantsUpdated > 0) {
+            await measure(deps.coreDb, session.shop, session.installedAt, "first_sync_success");
+          }
+          await recordActivationEventSafely(activationStore, {
+            session,
+            eventName: "order_sync_completed",
+            dedupeKey: buildSyncCompletedDedupeKey("order_sync_completed", session.installedAt, "auto"),
+            entityType: "order_sync",
+            metadata: {
+              trigger: "auto",
+              ordersScanned: result.ordersScanned,
+              variantsUpdated: result.variantsUpdated,
+              matchedVariants: result.matchedVariants,
+              hasOrders: result.hasOrders,
+              windowDays,
+            },
+          });
+        }
+        return { status: 200, body: result };
+      }
+      const result = await runManualOrderSyncForShop(session.shop, {
         sessionStore: deps.sessionStore,
-        prisma: deps.supplyChain,
+        supplyChain: deps.supplyChain,
+        coreDb: deps.coreDb,
         windowDays,
       });
-      if (result.variantsUpdated>0)
-        await measure(deps.coreDb,session.shop,session.installedAt,"first_sync_success");
+      if (result.variantsUpdated > 0) {
+        await measure(deps.coreDb, session.shop, session.installedAt, "first_sync_success");
+      }
+      await recordActivationEventSafely(activationStore, {
+        session,
+        eventName: "order_sync_completed",
+        dedupeKey: buildSyncCompletedDedupeKey("order_sync_completed", session.installedAt, "manual"),
+        entityType: "order_sync",
+        metadata: {
+          trigger: "manual",
+          ordersScanned: result.ordersScanned,
+          variantsUpdated: result.variantsUpdated,
+          matchedVariants: result.matchedVariants,
+          hasOrders: result.ordersScanned > 0,
+          windowDays,
+        },
+      });
 
       return {
         status: 200,
-        body: result,
+        body: {
+          ...result,
+          hasOrders: result.ordersScanned > 0,
+        },
       };
     }
 
@@ -393,7 +578,19 @@ export async function handleApiRequest(
       const id = decodeURIComponent(supplierMatch[1]);
 
       if (method === "PUT") {
-        return { status: 200, body: await updateSupplier(session.shop, id, body as Record<string, unknown>, deps.supplyChain) };
+        const updated = await updateSupplier(session.shop, id, body as Record<string, unknown>, deps.supplyChain);
+        const input = body as Record<string, unknown>;
+        if (typeof input.leadTimeDays === "number" && Number.isInteger(input.leadTimeDays) && input.leadTimeDays > 0) {
+          await recordActivationEventSafely(resolveActivationEventStore(deps), {
+            session,
+            eventName: "lead_time_configured",
+            dedupeKey: buildLeadTimeConfiguredDedupeKey(session.installedAt, id, input.leadTimeDays, []),
+            entityType: "supplier",
+            entityId: id,
+            metadata: { source: "supplier_update", leadTimeDays: input.leadTimeDays },
+          });
+        }
+        return { status: 200, body: updated };
       }
 
       if (method === "DELETE") {
@@ -438,7 +635,25 @@ export async function handleApiRequest(
             }
           }
           // Upserting the same mapping is an idempotent retry, not another SKU.
-          return { status: 201, body: await upsertSupplierMapping(session.shop, input, deps.supplyChain) };
+          const savedMapping = await upsertSupplierMapping(session.shop, input, deps.supplyChain);
+          await recordActivationEventSafely(resolveActivationEventStore(deps), {
+            session,
+            eventName: "lead_time_configured",
+            dedupeKey: buildLeadTimeConfiguredDedupeKey(
+              session.installedAt,
+              savedMapping.supplierId,
+              savedMapping.factoryLeadTimeDays,
+              [savedMapping.variantSnapshotId],
+            ),
+            entityType: "supplier_mapping",
+            entityId: savedMapping.id ?? savedMapping.variantSnapshotId,
+            metadata: {
+              source: "supplier_mapping",
+              leadTimeDays: savedMapping.factoryLeadTimeDays,
+              mappedCount: 1,
+            },
+          });
+          return { status: 201, body: savedMapping };
         });
       }
     }
@@ -490,6 +705,214 @@ export async function handleApiRequest(
       };
     }
 
+    if (method === "POST" && path === "/api/quick-start/lead-time") {
+      const session = await requireInstalledShop(query, deps);
+      const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+      const rawLeadTime = input.factoryLeadTimeDays;
+      const factoryLeadTimeDays = typeof rawLeadTime === "number" ? rawLeadTime : NaN;
+      if (!Number.isInteger(factoryLeadTimeDays) || factoryLeadTimeDays < 1 || factoryLeadTimeDays > 365) {
+        throw new ApiError(
+          "invalid_lead_time",
+          "Enter your real factory lead time as a whole number of days between 1 and 365.",
+          400,
+        );
+      }
+      const rawBuffer = input.reorderBufferDays;
+      const reorderBufferDays = rawBuffer === undefined || rawBuffer === null || rawBuffer === ""
+        ? 0
+        : Number(rawBuffer);
+      if (!Number.isInteger(reorderBufferDays) || reorderBufferDays < 0 || reorderBufferDays > 180) {
+        throw new ApiError(
+          "invalid_buffer_days",
+          "Safety buffer must be a whole number of days between 0 and 180.",
+          400,
+        );
+      }
+      if (!Array.isArray(input.variantSnapshotIds)) {
+        throw new ApiError("missing_variants", "Select at least one product to apply this lead time.", 400);
+      }
+      const variantSnapshotIds = Array.from(
+        new Set(
+          input.variantSnapshotIds
+            .filter((value): value is string => typeof value === "string")
+            .map((value) => value.trim())
+            .filter(Boolean),
+        ),
+      );
+      if (variantSnapshotIds.length === 0) {
+        throw new ApiError("missing_variants", "Select at least one product to apply this lead time.", 400);
+      }
+      const requestedSupplierId = typeof input.supplierId === "string" ? input.supplierId.trim() : "";
+      const requestedSupplierName = typeof input.supplierName === "string" ? input.supplierName.trim() : "";
+      const overwriteExisting = input.overwriteExisting === true;
+      if (!requestedSupplierId && !requestedSupplierName) {
+        throw new ApiError("missing_supplier", "Select an existing supplier or enter a supplier name.", 400);
+      }
+
+      const activationStore = resolveActivationEventStore(deps);
+      return await withShopLifecycle(deps.supplyChain, session.shop, async () => {
+        const entitlements = await getEntitlements(session.shop, deps);
+        const [shopVariants, existingMappings, existingSuppliers] = await Promise.all([
+          listVariantSnapshotsForShop(session.shop, deps.prisma),
+          listSupplierMappings(session.shop, deps.supplyChain),
+          listSuppliers(session.shop, deps.supplyChain),
+        ]);
+        const variantById = new Map(
+          shopVariants.map((variant) => [variant.id || variant.shopifyVariantId, variant]),
+        );
+
+        for (const variantId of variantSnapshotIds) {
+          const variant = variantById.get(variantId);
+          if (!variant) {
+            throw new ApiError("variant_not_found", "One or more selected products were not found in this shop.", 404);
+          }
+          if (isGiftCardVariant(variant)) {
+            throw new ApiError("invalid_variant", "Gift card variants cannot be mapped to a supplier.", 400);
+          }
+        }
+
+        const mappingByVariantId = new Map(
+          existingMappings.map((mapping) => [mapping.variantSnapshotId, mapping]),
+        );
+        const conflictingVariantIds = variantSnapshotIds.filter((id) => mappingByVariantId.has(id));
+        if (conflictingVariantIds.length > 0 && !overwriteExisting) {
+          return {
+            status: 409,
+            body: {
+              error: "mapping_exists",
+              message: "One or more selected products already have a supplier mapping. Confirm overwrite before replacing.",
+              conflictingVariantIds,
+            },
+          };
+        }
+
+        if (entitlements.skuLimit !== null) {
+          const allowedIds = await allowedVariantIdsForPlan(session.shop, entitlements, deps);
+          const newCount = variantSnapshotIds.filter((id) => !mappingByVariantId.has(id)).length;
+          if (
+            (allowedIds !== null && variantSnapshotIds.some((id) => !allowedIds.has(id))) ||
+            existingMappings.length + newCount > entitlements.skuLimit
+          ) {
+            throw new ApiError(
+              "pro_required",
+              `Your ${entitlements.plan} plan includes up to ${entitlements.skuLimit} active SKUs; upgrade to add more`,
+              402,
+            );
+          }
+        }
+
+        let supplier = requestedSupplierId
+          ? existingSuppliers.find((item) => item.id === requestedSupplierId) || null
+          : null;
+        if (requestedSupplierId && !supplier) {
+          throw new ApiError("supplier_not_found", "Selected supplier was not found in this shop.", 404);
+        }
+        if (!supplier) {
+          if (entitlements.supplierLimit !== null && existingSuppliers.length >= entitlements.supplierLimit) {
+            throw new ApiError(
+              "pro_required",
+              `Free includes up to ${entitlements.supplierLimit} suppliers; upgrade to AI Pro ($9.99/mo) for unlimited suppliers`,
+              402,
+            );
+          }
+          supplier = await createSupplier(
+            session.shop,
+            {
+              name: requestedSupplierName,
+              leadTimeDays: factoryLeadTimeDays,
+              country: typeof input.country === "string" && input.country.trim() ? input.country.trim() : "China",
+            },
+            deps.supplyChain,
+          );
+        }
+
+        const mappingsCreated = [];
+        for (const variantSnapshotId of variantSnapshotIds) {
+          const savedMapping = await upsertSupplierMapping(
+            session.shop,
+            {
+              variantSnapshotId,
+              supplierId: supplier.id!,
+              factoryLeadTimeDays,
+              reorderBufferDays,
+            },
+            deps.supplyChain,
+          );
+          mappingsCreated.push(savedMapping);
+        }
+
+        await recordActivationEventSafely(activationStore, {
+          session,
+          eventName: "lead_time_configured",
+          dedupeKey: buildLeadTimeConfiguredDedupeKey(
+            session.installedAt,
+            supplier.id!,
+            factoryLeadTimeDays,
+            variantSnapshotIds,
+          ),
+          entityType: "quick_start",
+          entityId: supplier.id!,
+          metadata: {
+            source: "quick_start",
+            leadTimeDays: factoryLeadTimeDays,
+            reorderBufferDays,
+            mappedCount: mappingsCreated.length,
+            overwriteExisting,
+          },
+        });
+
+        const core = deps.coreDb;
+        const result = core && pilot(session.shop)
+          ? await core.$transaction(async (tx) => {
+              const status = await syncStatus(tx, session.shop);
+              if (!status.asOf || status.stale) return { recommendations: [], generatedCount: 0, skippedCount: 0 };
+              return generateRecommendationsForShop(session.shop, tx, status.asOf);
+            })
+          : await generateRecommendationsForShop(session.shop, deps.supplyChain);
+
+        const visibleRecommendations = await filterRowsByPlanSkuLimit(
+          session.shop,
+          entitlements,
+          deps,
+          result.recommendations,
+        );
+        const velocities = await listSalesVelocityForShop(session.shop, deps.supplyChain);
+        const hasSalesData = velocities.some((row) => row.windowDays === 30 && row.estimatedDailySales > 0);
+        const selectedSet = new Set(variantSnapshotIds);
+        const firstRecommendation =
+          visibleRecommendations.find(
+            (rec) => selectedSet.has(rec.variantSnapshotId) && isFirstValueRecommendation(rec) && rec.latestReorderDate !== null,
+          ) ||
+          visibleRecommendations.find(
+            (rec) => isFirstValueRecommendation(rec) && rec.latestReorderDate !== null,
+          ) ||
+          null;
+
+        if (firstRecommendation) {
+          await recordFirstValueMilestones({
+            session,
+            entitlements,
+            firstValueRecommendation: firstRecommendation,
+            deps,
+            activationStore,
+            source: "quick_start",
+          });
+        }
+
+        return {
+          status: 200,
+          body: {
+            supplier,
+            mappingsCreated,
+            recommendations: visibleRecommendations,
+            firstRecommendation,
+            activated: Boolean(firstRecommendation),
+            hasSalesData,
+          },
+        };
+      });
+    }
+
     if (method === "POST" && path === "/api/recommendations/generate") {
       const session = await requireInstalledShop(query, deps);
       const entitlements = await getEntitlements(session.shop, deps);
@@ -507,39 +930,15 @@ export async function handleApiRequest(
       );
       const firstValueRecommendation = visibleRecommendations.find(isFirstValueRecommendation);
 
-      if (firstValueRecommendation && deps.config) {
-        const externalEventId = `first_value:shopify:${session.shop}:v1`;
-        const activationMetadata = {
-          definition: "real_sku_recommendation_with_supplier_and_sales_velocity",
-          variant_snapshot_id: firstValueRecommendation.variantSnapshotId,
-          risk_level: firstValueRecommendation.riskLevel,
-          plan: entitlements.plan,
-        };
-
-        await Promise.all([
-          // Confirm a real installed session so managed installs missed by older releases
-          // can be joined to activation. Metrics deduplicate by shop, not raw event rows.
-          trackGrowthEvent(deps.config, {
-            eventType: "INSTALL", source: "shopify", shop: session.shop,
-            metadata: { event_id: `install:shopify:${session.shop}:${session.installedAt}`, installed_at: session.installedAt, trigger: "installed_session_confirmation" },
-          }),
-          trackGrowthEvent(deps.config, {
-            eventType: "ACTIVATE",
-            source: "shopify",
-            shop: session.shop,
-            metadata: {
-              installed_at:session.installedAt,
-              event_id: externalEventId,
-              ...activationMetadata,
-            },
-          }),
-          trackRevenueEvent(deps.config, {
-            eventType: "ACTIVATE",
-            shop: session.shop,
-            externalId: externalEventId,
-            metadata: activationMetadata,
-          }),
-        ]);
+      if (firstValueRecommendation) {
+        await recordFirstValueMilestones({
+          session,
+          entitlements,
+          firstValueRecommendation,
+          deps,
+          activationStore: resolveActivationEventStore(deps),
+          source: "recommendations_generate",
+        });
       }
 
       return {
@@ -736,6 +1135,89 @@ async function filterRowsByPlanSkuLimit<T extends { variantSnapshotId: string }>
     return rows;
   }
   return rows.filter((row) => allowed.has(row.variantSnapshotId)).slice(0, entitlements.skuLimit ?? rows.length);
+}
+
+async function recordFirstValueMilestones(params: {
+  session: { shop: string; scope: string; installedAt: string };
+  entitlements: Entitlements;
+  firstValueRecommendation: {
+    variantSnapshotId: string;
+    riskLevel: string;
+    latestReorderDate: Date | string | null;
+  };
+  deps: ApiDeps;
+  activationStore: ActivationEventStore | undefined;
+  source: string;
+}) {
+  const { session, entitlements, firstValueRecommendation, deps, activationStore, source } = params;
+  const externalEventId = `first_value:shopify:${session.shop}:v1`;
+  const activationMetadata = {
+    definition: "real_sku_recommendation_with_supplier_and_sales_velocity",
+    variant_snapshot_id: firstValueRecommendation.variantSnapshotId,
+    risk_level: firstValueRecommendation.riskLevel,
+    latest_reorder_date: firstValueRecommendation.latestReorderDate
+      ? String(firstValueRecommendation.latestReorderDate)
+      : null,
+    plan: entitlements.plan,
+    source,
+  };
+
+  if (firstValueRecommendation.latestReorderDate !== null) {
+    await recordActivationEventSafely(activationStore, {
+      session,
+      eventName: "first_recommendation_generated",
+      dedupeKey: buildOncePerInstallDedupeKey("first_recommendation_generated", session.installedAt),
+      entityType: "recommendation",
+      entityId: firstValueRecommendation.variantSnapshotId,
+      metadata: activationMetadata,
+    });
+
+    const events = activationStore ? await activationStore.listForShop(session.shop) : [];
+    const hasProductSync = events.some((e) => e.eventName === "product_sync_completed");
+    const hasOrderSync = events.some((e) => e.eventName === "order_sync_completed");
+    const hasLeadTime = events.some((e) => e.eventName === "lead_time_configured");
+    if (source === "quick_start" || (hasProductSync && hasOrderSync && hasLeadTime)) {
+      await recordActivationEventSafely(activationStore, {
+        session,
+        eventName: "activation_completed",
+        dedupeKey: buildOncePerInstallDedupeKey("activation_completed", session.installedAt),
+        entityType: "recommendation",
+        entityId: firstValueRecommendation.variantSnapshotId,
+        metadata: activationMetadata,
+      });
+    }
+  }
+
+  if (deps.config) {
+    await Promise.all([
+      trackGrowthEvent(deps.config, {
+        eventType: "INSTALL",
+        source: "shopify",
+        shop: session.shop,
+        metadata: {
+          event_id: `install:shopify:${session.shop}:${session.installedAt}`,
+          installed_at: session.installedAt,
+          trigger: "installed_session_confirmation",
+        },
+      }),
+      trackGrowthEvent(deps.config, {
+        eventType: "ACTIVATE",
+        source: "shopify",
+        shop: session.shop,
+        metadata: {
+          installed_at: session.installedAt,
+          event_id: externalEventId,
+          ...activationMetadata,
+        },
+      }),
+      trackRevenueEvent(deps.config, {
+        eventType: "ACTIVATE",
+        shop: session.shop,
+        externalId: externalEventId,
+        metadata: activationMetadata,
+      }),
+    ]);
+  }
 }
 
 function isFirstValueRecommendation(recommendation: {

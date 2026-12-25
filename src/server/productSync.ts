@@ -3,6 +3,7 @@ import {
   createShopifyAdminClient,
   type ShopifyGraphqlClient,
 } from "../shopify/adminClient.ts";
+import { retryClient } from "./coreSync.ts";
 import { nextCursor, type PageInfo } from "../shopify/pagination.ts";
 import { PRODUCTS_FOR_SYNC_QUERY, PRODUCT_VARIANTS_PAGE_QUERY } from "../shopify/queries.ts";
 
@@ -89,7 +90,7 @@ export async function syncProductsForShop(
   },
 ): Promise<SyncProductsResult> {
   const graphqlClient =
-    deps.graphqlClient || (await createShopifyAdminClient(shop, deps.sessionStore));
+    deps.graphqlClient || retryClient(await createShopifyAdminClient(shop, deps.sessionStore));
   const syncedAt = deps.now || new Date();
   let syncedCount = 0;
   let skippedCount = 0;

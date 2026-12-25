@@ -2,6 +2,7 @@ import {
   createShopifyAdminClient,
   type ShopifyGraphqlClient,
 } from "../shopify/adminClient.ts";
+import { retryClient } from "./coreSync.ts";
 import { nextCursor, type PageInfo } from "../shopify/pagination.ts";
 import { ORDERS_FOR_SALES_VELOCITY_QUERY, ORDER_LINE_ITEMS_PAGE_QUERY } from "../shopify/queries.ts";
 import type { SessionStore } from "./sessionStore.ts";
@@ -106,7 +107,7 @@ export async function syncOrdersAndSalesVelocityForShop(
   const calculatedTo = now;
   const calculatedFrom = new Date(now.getTime() - windowDays * 24 * 60 * 60 * 1000);
   const graphqlClient =
-    deps.graphqlClient || (await createShopifyAdminClient(shop, deps.sessionStore));
+    deps.graphqlClient || retryClient(await createShopifyAdminClient(shop, deps.sessionStore));
   const orders = await fetchOrdersForSalesVelocity(graphqlClient, calculatedFrom, calculatedTo);
   const variants = await deps.prisma.variantSnapshot.findMany({ where: { shop } });
   const variantsByShopifyId = new Map(variants.map((variant) => [variant.shopifyVariantId, variant]));
