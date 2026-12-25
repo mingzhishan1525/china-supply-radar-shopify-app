@@ -607,6 +607,46 @@ export default function App() {
         }
 
         if (snapshots.length > 0 && loaded && loaded.salesVelocity.length === 0) {
+          // Existing merchants may have stale product snapshots (>36h old) from prior installs.
+          // Refresh product snapshots first so core/status asOf advances and generated reorder dates display.
+          const oldestProductSyncMs = snapshots
+            .map((item) => {
+              const raw = item.syncedAt || item.updatedAt;
+              return raw ? Date.parse(raw) : NaN;
+            })
+            .filter(Number.isFinite)
+            .sort((a, b) => a - b)[0];
+          const productsAreStale =
+            oldestProductSyncMs === undefined || Date.now() - oldestProductSyncMs > 36 * 3600 * 1000;
+          if (productsAreStale) {
+            setIsSyncingProducts(true);
+            try {
+              await fetchJson(`/api/sync/products?shop=${encodeURIComponent(shop)}&mode=auto`, {
+                method: "POST",
+              });
+              const refreshed = (
+                await fetchJson<{ products: VariantSnapshot[] }>(
+                  `/api/products?shop=${encodeURIComponent(shop)}`,
+                )
+              ).products;
+              if (isActive) {
+                snapshots = refreshed;
+                setProductsState({
+                  status: refreshed.length ? "success" : "empty",
+                  snapshots: refreshed,
+                });
+              }
+            } finally {
+              if (isActive) {
+                setIsSyncingProducts(false);
+              }
+            }
+          }
+
+          if (!isActive || snapshots.length === 0) {
+            return;
+          }
+
           if (loaded.status.hasReadOrdersScope === false) {
             setAutoOrderSyncState({
               status: "failed",
@@ -800,15 +840,35 @@ export default function App() {
     );
   }
 
-  // Show loading if host is missing (not in embedded context)
+  // Show a clear entry guide instead of an infinite spinner when opened outside Shopify Admin.
   if (!host && !shop && !demoMode) {
     return (
       <AppProvider i18n={enTranslations}>
-        <Page title="China Supply Radar">
-          <BlockStack gap="500" align="center">
-            <Spinner size="large" />
-            <Text as="p" variant="headingMd" tone="subdued">Loading app...</Text>
-          </BlockStack>
+        <Page
+          title="China Supply Radar"
+          subtitle="Track inventory days of cover, China supplier lead times, and 2027 Chinese New Year reorder dates."
+        >
+          <Layout>
+            <Layout.Section>
+              <Card>
+                <BlockStack gap="400">
+                  <Text as="h2" variant="headingMd">Open this app inside your Shopify Admin</Text>
+                  <Text as="p" tone="subdued">
+                    China Supply Radar needs an authenticated Shopify store session to sync products, 30-day orders, and supplier lead times securely.
+                  </Text>
+                  <List>
+                    <List.Item>Go to Shopify Admin &rarr; Apps &rarr; China Supply Radar to launch your store workspace.</List.Item>
+                    <List.Item>Once opened, products and 30-day orders sync automatically (zero sales fabricated if you have 0 orders).</List.Item>
+                    <List.Item>Enter your real factory lead time in Quick Start to get your first reorder date.</List.Item>
+                  </List>
+                  <InlineStack gap="300">
+                    <Button variant="primary" url="/?demoMode=1">Preview interactive demo</Button>
+                    <Button url="/landing">Learn more &amp; pricing</Button>
+                  </InlineStack>
+                </BlockStack>
+              </Card>
+            </Layout.Section>
+          </Layout>
         </Page>
       </AppProvider>
     );

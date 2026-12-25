@@ -1,11 +1,13 @@
 import type { PrismaClient } from "@prisma/client";
 import { ShopifyAdminError } from "../shopify/adminClient.ts";
+import { isTestShop } from "./activationEvents.ts";
 import {
   OrdersSyncError,
   syncOrdersAndSalesVelocityForShop,
   type SyncOrdersResult,
 } from "./ordersSync.ts";
 import {
+  ProductSyncError,
   syncProductsForShop,
   type SyncProductsResult,
   type VariantSnapshotPrismaClient,
@@ -41,6 +43,25 @@ export type OrderSyncStatusSummary = {
   lastOrderCount: number | null;
   lastOrderError: string | null;
   nextAttemptAt: string | null;
+  lastProductSyncStatus: string;
+  lastProductSyncAt: string | null;
+  lastProductCount: number | null;
+  lastProductError: string | null;
+};
+
+export type SyncRunTraceItem = {
+  id: string;
+  shop: string;
+  trigger: string;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  productCount: number;
+  orderCount: number;
+  errorCode: string | null;
+  nextAttemptAt: string | null;
+  isTest: boolean;
+  dataCategory: "test" | "production";
 };
 
 type CooldownEntry = {
@@ -54,12 +75,17 @@ const inflightProductSyncs = new Map<string, Promise<SyncProductsResult>>();
 const inflightOrderSyncs = new Map<string, Promise<AutoOrderSyncResult | SyncOrdersResult>>();
 const memoryAutoOrderSuccess = new Map<string, { at: string; orderCount: number }>();
 const memoryOrderCooldowns = new Map<string, CooldownEntry>();
+const memoryProductSyncStatus = new Map<
+  string,
+  { status: string; at: string; productCount: number | null; errorCode: string | null }
+>();
 
 export function resetSyncCoordinatorStateForTest() {
   inflightProductSyncs.clear();
   inflightOrderSyncs.clear();
   memoryAutoOrderSuccess.clear();
   memoryOrderCooldowns.clear();
+  memoryProductSyncStatus.clear();
 }
 
 export async function runCoordinatedProductSync(
@@ -67,16 +93,92 @@ export async function runCoordinatedProductSync(
   deps: {
     sessionStore: SessionStore;
     prisma: VariantSnapshotPrismaClient;
+    coreDb?: PrismaClient;
+    trigger?: "auto_products" | "manual_products";
+    now?: Date;
   },
 ): Promise<SyncProductsResult> {
   const existing = inflightProductSyncs.get(shop);
   if (existing) return existing;
 
-  const task = syncProductsForShop(shop, deps).finally(() => {
+  const task = executeCoordinatedProductSync(shop, deps).finally(() => {
     inflightProductSyncs.delete(shop);
   });
   inflightProductSyncs.set(shop, task);
   return task;
+}
+
+async function executeCoordinatedProductSync(
+  shop: string,
+  deps: {
+    sessionStore: SessionStore;
+    prisma: VariantSnapshotPrismaClient;
+    coreDb?: PrismaClient;
+    trigger?: "auto_products" | "manual_products";
+    now?: Date;
+  },
+): Promise<SyncProductsResult> {
+  const trigger = deps.trigger ?? "manual_products";
+  const now = deps.now || new Date();
+  const runRecord = deps.coreDb
+    ? await deps.coreDb.syncRun.create({
+        data: {
+          shop,
+          trigger,
+          startedAt: now,
+          status: "RUNNING",
+        },
+      })
+    : null;
+
+  try {
+    const result = await syncProductsForShop(shop, {
+      sessionStore: deps.sessionStore,
+      prisma: deps.prisma,
+      now,
+    });
+    const finishedAt = new Date();
+    if (deps.coreDb && runRecord) {
+      await deps.coreDb.syncRun.update({
+        where: { id: runRecord.id },
+        data: {
+          status: "SUCCESS",
+          finishedAt,
+          productCount: result.syncedCount,
+        },
+      });
+    } else {
+      memoryProductSyncStatus.set(shop, {
+        status: "SUCCESS",
+        at: finishedAt.toISOString(),
+        productCount: result.syncedCount,
+        errorCode: null,
+      });
+    }
+    return result;
+  } catch (error) {
+    const errorCode = extractSyncErrorCode(error);
+    const finishedAt = new Date();
+    if (deps.coreDb && runRecord) {
+      await deps.coreDb.syncRun.update({
+        where: { id: runRecord.id },
+        data: {
+          status: "FAILED",
+          finishedAt,
+          errorCode,
+          ...(error instanceof ProductSyncError ? { productCount: error.syncedCount } : {}),
+        },
+      });
+    } else {
+      memoryProductSyncStatus.set(shop, {
+        status: "FAILED",
+        at: finishedAt.toISOString(),
+        productCount: error instanceof ProductSyncError ? error.syncedCount : null,
+        errorCode,
+      });
+    }
+    throw error;
+  }
 }
 
 export async function runAutoOrderSyncForShop(
@@ -400,12 +502,70 @@ async function executeManualOrderSync(
   }
 }
 
+export async function getProductSyncStatusForShop(
+  shop: string,
+  coreDb?: PrismaClient,
+): Promise<{
+  lastProductSyncStatus: string;
+  lastProductSyncAt: string | null;
+  lastProductCount: number | null;
+  lastProductError: string | null;
+}> {
+  if (coreDb) {
+    const last = await coreDb.syncRun.findFirst({
+      where: { shop, trigger: { in: ["auto_products", "manual_products"] } },
+      orderBy: { startedAt: "desc" },
+    });
+    return {
+      lastProductSyncStatus: last?.status ?? "NEVER",
+      lastProductSyncAt: last?.finishedAt?.toISOString() ?? null,
+      lastProductCount: last?.status === "SUCCESS" ? last.productCount : null,
+      lastProductError: last?.status === "FAILED" ? last.errorCode ?? "sync_failed" : null,
+    };
+  }
+  const mem = memoryProductSyncStatus.get(shop);
+  return {
+    lastProductSyncStatus: mem?.status ?? "NEVER",
+    lastProductSyncAt: mem?.at ?? null,
+    lastProductCount: mem?.status === "SUCCESS" ? mem.productCount : null,
+    lastProductError: mem?.status === "FAILED" ? mem.errorCode : null,
+  };
+}
+
+export async function listSyncRunsForShop(
+  shop: string,
+  coreDb?: PrismaClient,
+): Promise<SyncRunTraceItem[]> {
+  if (!coreDb) return [];
+  const rows = await coreDb.syncRun.findMany({
+    where: { shop },
+    orderBy: { startedAt: "desc" },
+    take: 50,
+  });
+  const testFlag = isTestShop(shop);
+  return rows.map((row) => ({
+    id: row.id,
+    shop: row.shop,
+    trigger: row.trigger,
+    status: row.status,
+    startedAt: row.startedAt.toISOString(),
+    finishedAt: row.finishedAt ? row.finishedAt.toISOString() : null,
+    productCount: row.productCount,
+    orderCount: row.orderCount,
+    errorCode: row.errorCode ?? null,
+    nextAttemptAt: row.nextAttemptAt ? row.nextAttemptAt.toISOString() : null,
+    isTest: testFlag,
+    dataCategory: testFlag ? "test" : "production",
+  }));
+}
+
 export async function getOrderSyncStatusForShop(
   shop: string,
   scope: string,
   coreDb?: PrismaClient,
 ): Promise<OrderSyncStatusSummary> {
   const hasReadOrdersScope = scope.split(",").map((s) => s.trim()).includes("read_orders");
+  const productStatus = await getProductSyncStatusForShop(shop, coreDb);
   if (coreDb) {
     const last = await coreDb.syncRun.findFirst({
       where: { shop, trigger: { in: ["auto_orders", "manual_orders"] } },
@@ -418,6 +578,7 @@ export async function getOrderSyncStatusForShop(
       lastOrderCount: last?.status === "SUCCESS" ? last.orderCount : null,
       lastOrderError: last?.status === "FAILED" ? last.errorCode ?? "sync_failed" : null,
       nextAttemptAt: last?.nextAttemptAt?.toISOString() ?? null,
+      ...productStatus,
     };
   }
 
@@ -431,6 +592,7 @@ export async function getOrderSyncStatusForShop(
       lastOrderCount: null,
       lastOrderError: memCooldown.errorCode,
       nextAttemptAt: new Date(memCooldown.nextAttemptAtMs).toISOString(),
+      ...productStatus,
     };
   }
   if (memSuccess) {
@@ -441,6 +603,7 @@ export async function getOrderSyncStatusForShop(
       lastOrderCount: memSuccess.orderCount,
       lastOrderError: null,
       nextAttemptAt: null,
+      ...productStatus,
     };
   }
   return {
@@ -450,6 +613,7 @@ export async function getOrderSyncStatusForShop(
     lastOrderCount: null,
     lastOrderError: null,
     nextAttemptAt: null,
+    ...productStatus,
   };
 }
 
@@ -473,6 +637,7 @@ async function countRecentFailures(
 }
 
 function extractSyncErrorCode(error: unknown): string {
+  if (error instanceof ProductSyncError) return error.code;
   if (error instanceof OrdersSyncError) return error.code;
   if (error instanceof ShopifyAdminError) return error.code;
   if (error instanceof ShopifyTokenError) return error.code;

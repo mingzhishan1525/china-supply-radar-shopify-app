@@ -75,6 +75,7 @@ import {
 } from "./activationEvents.ts";
 import {
   getOrderSyncStatusForShop,
+  listSyncRunsForShop,
   runAutoOrderSyncForShop,
   runCoordinatedProductSync,
   runManualOrderSyncForShop,
@@ -380,6 +381,18 @@ export async function handleApiRequest(
       };
     }
 
+    if (method === "GET" && path === "/api/sync/runs") {
+      const session = await requireInstalledShop(query, deps);
+      const runs = await listSyncRunsForShop(session.shop, deps.coreDb);
+      return {
+        status: 200,
+        body: {
+          shop: session.shop,
+          runs,
+        },
+      };
+    }
+
     if (method === "POST" && path === "/api/sync/products") {
       const session = await requireInstalledShop(query, deps);
       const trigger: "auto" | "manual" = query.get("mode") === "auto" ? "auto" : "manual";
@@ -398,6 +411,8 @@ export async function handleApiRequest(
       const result = await runCoordinatedProductSync(session.shop, {
         sessionStore: deps.sessionStore,
         prisma: deps.prisma,
+        coreDb: deps.coreDb,
+        trigger: trigger === "auto" ? "auto_products" : "manual_products",
       });
       await recordActivationEventSafely(activationStore, {
         session,

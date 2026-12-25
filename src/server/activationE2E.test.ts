@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PrismaClient } from "@prisma/client";
+import { documentHeaders } from "../security/documentHeaders.ts";
 import { handleApiRequest, type ApiDeps } from "./api.ts";
 import { PrismaActivationEventStore } from "./activationEvents.ts";
 import type { BillingStatus } from "./billing.ts";
@@ -476,6 +477,147 @@ describe("Track E — First-value activation end-to-end & edge cases", () => {
         assert.equal(allowedPro.status, 200);
       } finally {
         globalThis.fetch = originalFetch;
+      }
+    });
+  });
+
+  it("records SyncRun traceability for product/order success & failure, isolates shops, and passes security/no-token-leak regression", async () => {
+    await withDb(async (db) => {
+      const prodShop = "trace-real.myshopify.com";
+      const testShop = "china-supply-radar-test.myshopify.com";
+      const secretAccessToken = "shpat_super_secret_access_999999";
+      const secretRefreshToken = "shprt_super_secret_refresh_888888";
+      const store = new PrismaSessionStore(db, config.encryptionSecret);
+      await store.save({
+        shop: prodShop,
+        accessToken: secretAccessToken,
+        refreshToken: secretRefreshToken,
+        accessTokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        refreshTokenExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
+        scope: "read_products,read_inventory,read_orders",
+      });
+      await store.save({
+        shop: testShop,
+        accessToken: "shpat_test_store_only_111111",
+        scope: "read_products,read_inventory,read_orders",
+      });
+
+      const capturedLogs: string[] = [];
+      const origLog = console.log;
+      const origWarn = console.warn;
+      const origError = console.error;
+      const capture = (...args: unknown[]) => capturedLogs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+      console.log = capture;
+      console.warn = capture;
+      console.error = capture;
+
+      const origFetch = globalThis.fetch;
+      let shouldFailProducts = false;
+      globalThis.fetch = async (_url, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { query?: string };
+        if (shouldFailProducts) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (body.query?.includes("ProductsForSync")) {
+          return Response.json({
+            data: {
+              products: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "gid://shopify/Product/10",
+                    title: "Trace Item",
+                    variants: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      nodes: [
+                        {
+                          id: "gid://shopify/ProductVariant/10",
+                          title: "Default Title",
+                          sku: "TR-10",
+                          price: "15.00",
+                          inventoryQuantity: 12,
+                          createdAt: "2026-01-01T00:00:00Z",
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return Response.json({ data: { orders: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } });
+      };
+
+      try {
+        // 1. Product sync success + failure both write SyncRun
+        const okProd = await handleApiRequest("POST", "/api/sync/products", new URLSearchParams({ shop: prodShop, mode: "auto" }), makeDeps(db, prodShop));
+        assert.equal(okProd.status, 200);
+
+        shouldFailProducts = true;
+        const failProd = await handleApiRequest("POST", "/api/sync/products", new URLSearchParams({ shop: prodShop }), makeDeps(db, prodShop));
+        assert.equal(failProd.status, 403);
+
+        // 2. Test store product sync writes test-categorized SyncRun
+        shouldFailProducts = false;
+        const okTestProd = await handleApiRequest("POST", "/api/sync/products", new URLSearchParams({ shop: testShop, mode: "auto" }), makeDeps(db, testShop));
+        assert.equal(okTestProd.status, 200);
+
+        // 3. GET /api/sync/runs enforces shop isolation and production/test labels
+        const prodRunsRes = await handleApiRequest("GET", "/api/sync/runs", new URLSearchParams({ shop: prodShop }), makeDeps(db, prodShop));
+        assert.equal(prodRunsRes.status, 200);
+        const prodRuns = (prodRunsRes.body as { runs: Array<{ shop: string; trigger: string; status: string; productCount: number; errorCode: string | null; dataCategory: string; isTest: boolean }> }).runs;
+        assert.equal(prodRuns.length, 2);
+        assert.ok(prodRuns.every((r) => r.shop === prodShop && r.dataCategory === "production" && r.isTest === false));
+        assert.ok(prodRuns.some((r) => r.trigger === "auto_products" && r.status === "SUCCESS" && r.productCount === 1));
+        assert.ok(prodRuns.some((r) => r.trigger === "manual_products" && r.status === "FAILED" && r.errorCode === "unauthorized"));
+
+        const statusRes = await handleApiRequest("GET", "/api/core/status", new URLSearchParams({ shop: prodShop }), makeDeps(db, prodShop));
+        assert.equal(statusRes.status, 200);
+        const statusBody = statusRes.body as { lastProductSyncStatus: string; lastProductError: string | null };
+        assert.equal(statusBody.lastProductSyncStatus, "FAILED");
+        assert.equal(statusBody.lastProductError, "unauthorized");
+
+        const testRuns = ((await handleApiRequest("GET", "/api/sync/runs", new URLSearchParams({ shop: testShop }), makeDeps(db, testShop))).body as { runs: Array<{ shop: string; dataCategory: string; isTest: boolean }> }).runs;
+        assert.equal(testRuns.length, 1);
+        assert.equal(testRuns[0].shop, testShop);
+        assert.equal(testRuns[0].dataCategory, "test");
+        assert.equal(testRuns[0].isTest, true);
+
+        // 4. All new endpoints reject missing / invalid / cross-shop auth with 401 and zero writes
+        const appEventCountBefore = await db.appEvent.count();
+        for (const [method, path, auth] of [
+          ["POST", "/api/app-events/opened", null],
+          ["GET", "/api/app-events", "Bearer invalid.jwt.token"],
+          ["GET", "/api/sync/runs", authHeader(testShop)],
+          ["POST", "/api/quick-start/lead-time", authHeader(testShop)],
+        ] as const) {
+          const denied = await handleApiRequest(method, path, new URLSearchParams({ shop: prodShop }), {
+            ...makeDeps(db, prodShop),
+            authorizationHeader: auth,
+          });
+          assert.equal(denied.status, 401, `${method} ${path} must return 401`);
+        }
+        assert.equal(await db.appEvent.count(), appEventCountBefore);
+
+        // 5. iframe CSP security headers remain intact
+        const signed = new URLSearchParams({ embedded: "1", shop: prodShop, timestamp: String(Math.floor(Date.now() / 1000)) });
+        signed.set("hmac", createHmac("sha256", config.apiSecret).update(signed.toString()).digest("hex"));
+        assert.equal(documentHeaders(signed, config)["Content-Security-Policy"], `frame-ancestors https://${prodShop} https://admin.shopify.com;`);
+        assert.equal(documentHeaders(signed, config)["Cache-Control"], "private, no-store");
+        assert.equal(documentHeaders(new URLSearchParams(), config)["Content-Security-Policy"], "frame-ancestors 'none';");
+        assert.equal(documentHeaders(new URLSearchParams({ shop: prodShop }), config)["Content-Security-Policy"], "frame-ancestors 'none';");
+
+        // 6. Zero token / secret exposure across all captured logs
+        const allLogs = capturedLogs.join("\n");
+        assert.equal(allLogs.includes(secretAccessToken), false);
+        assert.equal(allLogs.includes(secretRefreshToken), false);
+        assert.equal(allLogs.includes(config.apiSecret), false);
+      } finally {
+        globalThis.fetch = origFetch;
+        console.log = origLog;
+        console.warn = origWarn;
+        console.error = origError;
       }
     });
   });
