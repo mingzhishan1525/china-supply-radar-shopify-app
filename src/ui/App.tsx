@@ -21,6 +21,7 @@ import {
   Banner,
 } from "@shopify/polaris";
 import { redirectToShopifyBillingApproval } from "./billingRedirect";
+import { formatDailySalesKpiValue } from "./dailySalesKpi";
 import { withSessionTokenRetry } from "./sessionRetry";
 import { AiCopilotCard, type AiCopilotApiResponse } from "./AiCopilotCard";
 import enTranslations from "@shopify/polaris/locales/en.json";
@@ -3000,9 +3001,7 @@ function getDecisionKpis(
       return [
         {
           label: "Daily Sales",
-          value: salesVelocity.length
-            ? `${(salesVelocity.reduce((sum, item) => sum + item.estimatedDailySales, 0) / salesVelocity.length).toFixed(1)} units/day`
-            : "Pending",
+          value: formatDailySalesKpiValue(salesVelocity, [], demoMode),
           tone: "info" as const,
         },
         { label: "Stock Coverage (days)", value: "Pending", tone: "info" as const },
@@ -3011,9 +3010,6 @@ function getDecisionKpis(
     }
   }
 
-  const averageDailySales = salesVelocity.length
-    ? salesVelocity.reduce((sum, item) => sum + item.estimatedDailySales, 0) / salesVelocity.length
-    : recommendations.reduce((sum, item) => sum + (item.estimatedDailySales || 0), 0) / Math.max(recommendations.length, 1);
   const nextReorderDate = reorderQueue[0]?.recommendedReorderDate
     ? formatDate(reorderQueue[0].recommendedReorderDate)
     : recommendations.some(item => item.riskLevel !== "low") ? "Review stock and supplier data" : "No reorder date calculated";
@@ -3021,7 +3017,7 @@ function getDecisionKpis(
   return [
     {
       label: "Daily Sales",
-      value: salesVelocity.length || demoMode || averageDailySales > 0 ? `${averageDailySales.toFixed(1)} units/day` : "Pending",
+      value: formatDailySalesKpiValue(salesVelocity, recommendations, demoMode),
       tone: "info" as const,
     },
     {
