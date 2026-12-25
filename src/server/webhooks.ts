@@ -6,6 +6,7 @@ import { trackRevenueEvent } from "./revenueTracking.ts";
 import type { SessionStore } from "./sessionStore.ts";
 
 export type ShopDataCleanupStore = {
+  shop?: { deleteMany(args: { where: { shopDomain: string } }): Promise<{ count: number }> };
   shopSession?: DeleteManyModel;
   variantSnapshot?: DeleteManyModel;
   supplier?: DeleteManyModel;
@@ -148,9 +149,15 @@ export async function deleteShopDataForShop(
     store.aiUsageLog,store.syncRun,store.inventoryObservation,store.dailySkuSales,
   ]);
 
-  await Promise.all(
-    models
+  const shopCleanups = cleanupStores
+    .map((store) => store.shop)
+    .filter((model): model is { deleteMany(args: { where: { shopDomain: string } }): Promise<{ count: number }> } => Boolean(model?.deleteMany))
+    .map((model) => model.deleteMany({ where: { shopDomain } }));
+
+  await Promise.all([
+    ...models
       .filter((model): model is DeleteManyModel => Boolean(model?.deleteMany))
       .map((model) => model.deleteMany({ where: { shop: shopDomain } })),
-  );
+    ...shopCleanups,
+  ]);
 }

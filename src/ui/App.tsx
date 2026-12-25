@@ -26,7 +26,7 @@ import { AiCopilotCard, type AiCopilotApiResponse } from "./AiCopilotCard";
 import enTranslations from "@shopify/polaris/locales/en.json";
 import type { ReactNode } from "react";
 import {CoreTools,RateComparison} from "./CoreTools";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   calculateReorderRecommendation,
   type RiskLevel,
@@ -180,17 +180,39 @@ type SalesVelocity = {
 
 type OrdersSyncResult = {
   ordersScanned: number;
-  lineItemsScanned: number;
+  lineItemsScanned?: number;
   variantsUpdated: number;
-  matchedVariants: number;
-  unmatchedLineItems: number;
-  skippedCount: number;
-  lastOrderCreatedAt: string | null;
-  syncStartedAt: string;
-  syncFinishedAt: string;
+  matchedVariants?: number;
+  unmatchedLineItems?: number;
+  skippedCount?: number;
+  lastOrderCreatedAt?: string | null;
+  syncStartedAt?: string;
+  syncFinishedAt?: string;
   windowDays: number;
-  calculatedFrom: string;
-  calculatedTo: string;
+  calculatedFrom?: string;
+  calculatedTo?: string;
+  skipped?: boolean;
+  autoTriggered?: boolean;
+  reason?: "no_products" | "already_synced" | "cooldown";
+  hasOrders?: boolean;
+  errorCode?: string | null;
+  nextAttemptAt?: string | null;
+};
+
+type AutoOrderSyncState = {
+  status: "idle" | "running" | "completed_with_orders" | "completed_no_orders" | "skipped" | "failed";
+  message?: string;
+  errorCode?: string | null;
+  nextAttemptAt?: string | null;
+};
+
+type QuickStartResult = {
+  supplier: Supplier;
+  mappingsCreated: SupplierMapping[];
+  recommendations: Recommendation[];
+  firstRecommendation: Recommendation | null;
+  activated: boolean;
+  hasSalesData: boolean;
 };
 
 type BillingState =
@@ -336,12 +358,28 @@ export default function App() {
   });
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [mappings, setMappings] = useState<SupplierMapping[]>([]);
-  type Status={enabled:boolean;state:string;asOf:string|null;lastSuccess?:string;stale:boolean;error?:string}
+  type Status={
+    enabled:boolean;
+    state:string;
+    asOf:string|null;
+    lastSuccess?:string;
+    stale:boolean;
+    error?:string;
+    hasReadOrdersScope?:boolean;
+    lastOrderSyncStatus?:string;
+    lastOrderSyncAt?:string|null;
+    lastOrderCount?:number|null;
+    lastOrderError?:string|null;
+    nextAttemptAt?:string|null;
+  }
   const [sync,setSync]=useState<Status|null>(null)
   const [savedRecommendations, setRecommendations] = useState<Recommendation[]>([]);
   const [salesVelocity, setSalesVelocity] = useState<SalesVelocity[]>([]);
   const [savedQueue, setReorderQueue] = useState<ReorderQueueItem[]>([]);
   const [ordersSyncResult, setOrdersSyncResult] = useState<OrdersSyncResult | null>(null);
+  const [autoOrderSyncState, setAutoOrderSyncState] = useState<AutoOrderSyncState>({ status: "idle" });
+  const [quickStartResult, setQuickStartResult] = useState<QuickStartResult | null>(null);
+  const bootstrappedShopsRef = useRef<Set<string>>(new Set());
   const [billingState, setBillingState] = useState<BillingState>({ status: "unknown" });
   const [isCancellingBilling, setIsCancellingBilling] = useState(false);
   const [isSyncingProducts, setIsSyncingProducts] = useState(false);
@@ -372,29 +410,42 @@ export default function App() {
   const reorderQueue=stale?[]:savedQueue
   const loadSupplyChainData = async () => {
     if (!shop) {
-      return;
+      return null;
     }
 
-    await Promise.all([
-      fetchJson<Status>(`/api/core/status?shop=${encodeURIComponent(shop)}`),
-      fetchJson<{ suppliers: Supplier[] }>(`/api/suppliers?shop=${encodeURIComponent(shop)}`),
-      fetchJson<{ mappings: SupplierMapping[] }>(`/api/supplier-mappings?shop=${encodeURIComponent(shop)}`),
-      fetchJson<{ recommendations: Recommendation[] }>(`/api/recommendations?shop=${encodeURIComponent(shop)}`),
-      fetchJson<{ salesVelocity: SalesVelocity[] }>(`/api/sales-velocity?shop=${encodeURIComponent(shop)}`),
-      fetchJson<{ queue: ReorderQueueItem[] }>(`/api/reorder-queue?shop=${encodeURIComponent(shop)}`),
-    ])
-      .then(([status,suppliersPayload, mappingsPayload, recommendationsPayload, velocityPayload, queuePayload]) => {
-        setSync(status);
-        setSuppliers(suppliersPayload.suppliers);
-        setMappings(mappingsPayload.mappings);
-        setRecommendations(recommendationsPayload.recommendations);
-        setSalesVelocity(status.enabled?velocityPayload.salesVelocity.filter(v=>v.windowDays===30):velocityPayload.salesVelocity);
-        setReorderQueue(queuePayload.queue);
-        setDataError(null);
-      })
-      .catch((error) => {
-        setSync(null);setDataError(error instanceof Error ? error.message : "Unable to load supplier data");
-      });
+    try {
+      const [status, suppliersPayload, mappingsPayload, recommendationsPayload, velocityPayload, queuePayload] =
+        await Promise.all([
+          fetchJson<Status>(`/api/core/status?shop=${encodeURIComponent(shop)}`),
+          fetchJson<{ suppliers: Supplier[] }>(`/api/suppliers?shop=${encodeURIComponent(shop)}`),
+          fetchJson<{ mappings: SupplierMapping[] }>(`/api/supplier-mappings?shop=${encodeURIComponent(shop)}`),
+          fetchJson<{ recommendations: Recommendation[] }>(`/api/recommendations?shop=${encodeURIComponent(shop)}`),
+          fetchJson<{ salesVelocity: SalesVelocity[] }>(`/api/sales-velocity?shop=${encodeURIComponent(shop)}`),
+          fetchJson<{ queue: ReorderQueueItem[] }>(`/api/reorder-queue?shop=${encodeURIComponent(shop)}`),
+        ]);
+      const normalizedVelocity = status.enabled
+        ? velocityPayload.salesVelocity.filter((v) => v.windowDays === 30)
+        : velocityPayload.salesVelocity;
+      setSync(status);
+      setSuppliers(suppliersPayload.suppliers);
+      setMappings(mappingsPayload.mappings);
+      setRecommendations(recommendationsPayload.recommendations);
+      setSalesVelocity(normalizedVelocity);
+      setReorderQueue(queuePayload.queue);
+      setDataError(null);
+      return {
+        status,
+        suppliers: suppliersPayload.suppliers,
+        mappings: mappingsPayload.mappings,
+        recommendations: recommendationsPayload.recommendations,
+        salesVelocity: normalizedVelocity,
+        queue: queuePayload.queue,
+      };
+    } catch (error) {
+      setSync(null);
+      setDataError(error instanceof Error ? error.message : "Unable to load supplier data");
+      return null;
+    }
   };
 
   const loadProducts = async () => {
@@ -466,6 +517,12 @@ export default function App() {
         { method: "POST" },
       );
       setOrdersSyncResult(result);
+      setAutoOrderSyncState({
+        status: result.ordersScanned > 0 ? "completed_with_orders" : "completed_no_orders",
+        message: result.ordersScanned > 0
+          ? `Synced ${result.ordersScanned} orders from the last 30 days.`
+          : "0 orders found in the last 30 days — no sales velocity is fabricated.",
+      });
       await loadProducts();
       await fetchJson(`/api/recommendations/generate?shop=${encodeURIComponent(shop)}`, {
         method: "POST",
@@ -473,7 +530,10 @@ export default function App() {
       await loadSupplyChainData();
       setDataError(null);
     } catch (error) {
-      await loadSupplyChainData();setDataError(error instanceof Error ? error.message : "Unable to sync orders");
+      const message = error instanceof Error ? error.message : "Unable to sync orders";
+      setAutoOrderSyncState({ status: "failed", message });
+      await loadSupplyChainData();
+      setDataError(message);
     } finally {
       setIsSyncingOrders(false);
     }
@@ -485,60 +545,150 @@ export default function App() {
     }
 
     let isActive = true;
+    const isFirstBootstrap = !bootstrappedShopsRef.current.has(shop);
+    if (isFirstBootstrap) {
+      bootstrappedShopsRef.current.add(shop);
+      // Record real app_opened event independently of product sync side effects.
+      void fetchJson(`/api/app-events/opened?shop=${encodeURIComponent(shop)}`, {
+        method: "POST",
+        body: JSON.stringify({
+          source: "embedded_app",
+          embedded: Boolean(host),
+          path: typeof window === "undefined" ? "/" : window.location.pathname,
+        }),
+      }).catch(() => {
+        // Observability must never interrupt app initialization.
+      });
+    }
+
     setProductsState({ status: "loading", snapshots: [] });
 
-    fetchJson<{ products: VariantSnapshot[] }>(`/api/products?shop=${encodeURIComponent(shop)}`)
-      .then((payload) => {
+    const bootstrap = async () => {
+      try {
+        let snapshots = (
+          await fetchJson<{ products: VariantSnapshot[] }>(
+            `/api/products?shop=${encodeURIComponent(shop)}`,
+          )
+        ).products;
         if (!isActive) {
           return;
         }
 
-        if (payload.products.length === 0) {
+        if (snapshots.length === 0) {
           setIsSyncingProducts(true);
-          return fetchJson(`/api/sync/products?shop=${encodeURIComponent(shop)}`, {
-            method: "POST",
-          })
-            .then(() => fetchJson<{ products: VariantSnapshot[] }>(`/api/products?shop=${encodeURIComponent(shop)}`))
-            .then((syncedPayload) => {
-              if (!isActive) {
-                return;
-              }
-
-              setProductsState({
-                status: syncedPayload.products.length ? "success" : "empty",
-                snapshots: syncedPayload.products,
-              });
-            })
-            .finally(() => {
-              if (isActive) {
-                setIsSyncingProducts(false);
-              }
+          try {
+            await fetchJson(`/api/sync/products?shop=${encodeURIComponent(shop)}&mode=auto`, {
+              method: "POST",
             });
+            snapshots = (
+              await fetchJson<{ products: VariantSnapshot[] }>(
+                `/api/products?shop=${encodeURIComponent(shop)}`,
+              )
+            ).products;
+          } finally {
+            if (isActive) {
+              setIsSyncingProducts(false);
+            }
+          }
+        }
+
+        if (!isActive) {
+          return;
         }
 
         setProductsState({
-          status: "success",
-          snapshots: payload.products,
+          status: snapshots.length ? "success" : "empty",
+          snapshots,
         });
-      })
-      .catch((error) => {
-        if (!isActive) {
+
+        const loaded = await loadSupplyChainData();
+        if (!isActive || !isFirstBootstrap) {
           return;
         }
 
+        if (snapshots.length > 0 && loaded && loaded.salesVelocity.length === 0) {
+          if (loaded.status.hasReadOrdersScope === false) {
+            setAutoOrderSyncState({
+              status: "failed",
+              errorCode: "missing_read_orders_scope",
+              message: "Order read permission (read_orders) is missing. Reconnect Shopify to sync order history.",
+            });
+            return;
+          }
+          setIsSyncingOrders(true);
+          setAutoOrderSyncState({ status: "running", message: "Syncing your last 30 days of orders automatically..." });
+          try {
+            const autoResult = await fetchJson<OrdersSyncResult>(
+              `/api/sync/orders?shop=${encodeURIComponent(shop)}&windowDays=30&mode=auto`,
+              { method: "POST" },
+            );
+            if (!isActive) {
+              return;
+            }
+            if (autoResult.skipped) {
+              if (autoResult.reason === "cooldown") {
+                setAutoOrderSyncState({
+                  status: "skipped",
+                  errorCode: autoResult.errorCode ?? null,
+                  nextAttemptAt: autoResult.nextAttemptAt ?? null,
+                  message: `Automatic order sync is paused after a previous error${autoResult.errorCode ? ` (${autoResult.errorCode})` : ""}. You can retry manually when ready.`,
+                });
+              } else if (autoResult.reason === "no_products") {
+                setAutoOrderSyncState({
+                  status: "skipped",
+                  message: "No products synced yet — order sync skipped.",
+                });
+              } else {
+                setAutoOrderSyncState({
+                  status: autoResult.hasOrders ? "completed_with_orders" : "completed_no_orders",
+                  message: autoResult.hasOrders
+                    ? "Order history was already synced."
+                    : "Order sync already ran — 0 orders found in the last 30 days.",
+                });
+              }
+            } else {
+              setOrdersSyncResult(autoResult);
+              setAutoOrderSyncState({
+                status: autoResult.ordersScanned > 0 ? "completed_with_orders" : "completed_no_orders",
+                message: autoResult.ordersScanned > 0
+                  ? `Automatically synced ${autoResult.ordersScanned} orders from the last 30 days.`
+                  : "Order sync complete: 0 orders found in the last 30 days — no sales velocity is fabricated.",
+              });
+              await fetchJson(`/api/recommendations/generate?shop=${encodeURIComponent(shop)}`, {
+                method: "POST",
+              });
+              await loadSupplyChainData();
+            }
+          } catch (orderError) {
+            if (isActive) {
+              const message = orderError instanceof Error ? orderError.message : "Automatic order sync failed";
+              setAutoOrderSyncState({ status: "failed", message });
+              setDataError(message);
+            }
+          } finally {
+            if (isActive) {
+              setIsSyncingOrders(false);
+            }
+          }
+        }
+      } catch (error) {
+        if (!isActive) {
+          return;
+        }
         setProductsState({
           status: "error",
           snapshots: [],
           error: error instanceof Error ? error.message : "Unable to load products",
         });
-      });
+      }
+    };
 
-    loadSupplyChainData();
+    void bootstrap();
 
     return () => {
       isActive = false;
     };
-  }, [shop]);
+  }, [shop, host]);
 
   useEffect(() => {
     if (!shop) {
@@ -737,6 +887,12 @@ export default function App() {
             salesVelocity={salesVelocity}
             reorderQueue={reorderQueue}
             ordersSyncResult={ordersSyncResult}
+            autoOrderSyncState={autoOrderSyncState}
+            quickStartResult={quickStartResult}
+            onQuickStartComplete={async (result) => {
+              setQuickStartResult(result);
+              await loadSupplyChainData();
+            }}
             isSyncingOrders={isSyncingOrders}
             isSyncingProducts={isSyncingProducts}
             demoMode={demoMode}
@@ -756,7 +912,7 @@ export default function App() {
         ) : null}
         {selectedTab === 1 ? (
           <BlockStack gap="400">
-            {sync?.enabled&&shop&&<CoreTools suppliers={suppliers} refresh={loadSupplyChainData} submit={data=>fetchJson(`/api/core/supplier-kit?shop=${encodeURIComponent(shop)}`,{method:"POST",body:JSON.stringify(data)})}/>}
+            {sync?.enabled&&shop&&<CoreTools suppliers={suppliers} refresh={async () => { await loadSupplyChainData(); }} submit={data=>fetchJson(`/api/core/supplier-kit?shop=${encodeURIComponent(shop)}`,{method:"POST",body:JSON.stringify(data)})}/>}
             <Suppliers
               shop={shop}
               suppliers={suppliers}
@@ -795,6 +951,7 @@ export default function App() {
           <Orders
             products={productsState.snapshots}
             ordersSyncResult={ordersSyncResult}
+            autoOrderSyncState={autoOrderSyncState}
             salesVelocity={salesVelocity}
             isSyncingOrders={isSyncingOrders}
             onSyncOrders={syncOrders}
@@ -1145,6 +1302,9 @@ function Overview({
   salesVelocity,
   reorderQueue,
   ordersSyncResult,
+  autoOrderSyncState,
+  quickStartResult,
+  onQuickStartComplete,
   isSyncingOrders,
   isSyncingProducts,
   demoMode,
@@ -1171,6 +1331,9 @@ function Overview({
   salesVelocity: SalesVelocity[];
   reorderQueue: ReorderQueueItem[];
   ordersSyncResult: OrdersSyncResult | null;
+  autoOrderSyncState: AutoOrderSyncState;
+  quickStartResult: QuickStartResult | null;
+  onQuickStartComplete: (result: QuickStartResult) => Promise<void>;
   isSyncingOrders: boolean;
   isSyncingProducts: boolean;
   demoMode: boolean;
@@ -1216,8 +1379,16 @@ function Overview({
   );
   const skuCards = getSkuCards(productInsights, recommendations, productsState.snapshots);
   const hasSyncedOrders = Boolean(ordersSyncResult) || salesVelocity.length > 0 || recommendations.length > 0;
+  const hasPositiveSales = salesVelocity.some((item) => item.unitsSold > 0);
   const hasMappedSupplier = suppliers.length > 0 && mappings.length > 0;
-  const setupComplete = productsState.snapshots.length > 0 && hasSyncedOrders && hasMappedSupplier;
+  const firstReorderRec =
+    quickStartResult?.firstRecommendation ||
+    recommendations.find(
+      (rec) => Boolean(rec.supplierId) && rec.latestReorderDate !== null && !rec.riskLevel.startsWith("pending"),
+    ) ||
+    null;
+  const setupComplete =
+    productsState.snapshots.length > 0 && hasSyncedOrders && hasMappedSupplier && Boolean(firstReorderRec);
 
   return (
     <Layout>
@@ -1228,68 +1399,27 @@ function Overview({
           onSyncProducts={onSyncProducts}
         />
       </Layout.Section>
-      {!demoMode && !setupComplete ? (
+      {!demoMode && (!setupComplete || quickStartResult) ? (
         <Layout.Section>
-          <Card>
-            <BlockStack gap="300">
-              <InlineStack align="space-between" blockAlign="center" wrap>
-                <Text as="h2" variant="headingMd">Quick Start (60-second setup)</Text>
-                <Badge tone="info">
-                  {`${Number(productsState.snapshots.length > 0 && hasSyncedOrders) + Number(hasMappedSupplier) + Number(Boolean(aiResult))} / 3 done`}
-                </Badge>
-              </InlineStack>
-              <InlineGrid columns={{ xs: 1, md: 3 }} gap="300">
-                <Card>
-                  <BlockStack gap="200">
-                    <InlineStack align="space-between" blockAlign="center">
-                      <Text as="h3" variant="headingSm">1. Sync Shopify data</Text>
-                      <Badge tone={productsState.snapshots.length > 0 && hasSyncedOrders ? "success" : "attention"}>
-                        {productsState.snapshots.length > 0 && hasSyncedOrders ? "Done" : "Next"}
-                      </Badge>
-                    </InlineStack>
-                    <Text as="p" variant="bodySm" tone="subdued">
-                      Pull inventory and 30-day order velocity.
-                    </Text>
-                    <Button size="slim" onClick={onSyncOrders} loading={isSyncingOrders}>
-                      Sync Order History
-                    </Button>
-                  </BlockStack>
-                </Card>
-                <Card>
-                  <BlockStack gap="200">
-                    <InlineStack align="space-between" blockAlign="center">
-                      <Text as="h3" variant="headingSm">2. Map a China supplier</Text>
-                      <Badge tone={hasMappedSupplier ? "success" : "attention"}>
-                        {hasMappedSupplier ? "Done" : "Next"}
-                      </Badge>
-                    </InlineStack>
-                    <Text as="p" variant="bodySm" tone="subdued">
-                      Set factory lead time for accurate reorder dates.
-                    </Text>
-                    <Button size="slim" onClick={onOpenSuppliers}>
-                      Open Suppliers
-                    </Button>
-                  </BlockStack>
-                </Card>
-                <Card>
-                  <BlockStack gap="200">
-                    <InlineStack align="space-between" blockAlign="center">
-                      <Text as="h3" variant="headingSm">3. Run AI CNY check</Text>
-                      <Badge tone={aiResult ? "success" : "info"}>
-                        {aiResult ? "Done" : "Free"}
-                      </Badge>
-                    </InlineStack>
-                    <Text as="p" variant="bodySm" tone="subdued">
-                      Spot 2027 Chinese New Year stockout risk below.
-                    </Text>
-                    <Button size="slim" onClick={onOpenQueue}>
-                      View full risk queue
-                    </Button>
-                  </BlockStack>
-                </Card>
-              </InlineGrid>
-            </BlockStack>
-          </Card>
+          <QuickStartCard
+            shop={shop}
+            snapshots={productsState.snapshots}
+            suppliers={suppliers}
+            mappings={mappings}
+            salesVelocity={salesVelocity}
+            hasSyncedOrders={hasSyncedOrders}
+            hasPositiveSales={hasPositiveSales}
+            hasMappedSupplier={hasMappedSupplier}
+            autoOrderSyncState={autoOrderSyncState}
+            ordersSyncResult={ordersSyncResult}
+            isSyncingOrders={isSyncingOrders}
+            onSyncOrders={onSyncOrders}
+            onOpenSuppliers={onOpenSuppliers}
+            onOpenQueue={onOpenQueue}
+            firstReorderRec={firstReorderRec}
+            quickStartResult={quickStartResult}
+            onQuickStartComplete={onQuickStartComplete}
+          />
         </Layout.Section>
       ) : null}
       <Layout.Section>
@@ -1391,6 +1521,353 @@ function Overview({
   );
 }
 
+function QuickStartCard({
+  shop,
+  snapshots,
+  suppliers,
+  mappings,
+  salesVelocity,
+  hasSyncedOrders,
+  hasPositiveSales,
+  hasMappedSupplier,
+  autoOrderSyncState,
+  ordersSyncResult,
+  isSyncingOrders,
+  onSyncOrders,
+  onOpenSuppliers,
+  onOpenQueue,
+  firstReorderRec,
+  quickStartResult,
+  onQuickStartComplete,
+}: {
+  shop: string | null;
+  snapshots: VariantSnapshot[];
+  suppliers: Supplier[];
+  mappings: SupplierMapping[];
+  salesVelocity: SalesVelocity[];
+  hasSyncedOrders: boolean;
+  hasPositiveSales: boolean;
+  hasMappedSupplier: boolean;
+  autoOrderSyncState: AutoOrderSyncState;
+  ordersSyncResult: OrdersSyncResult | null;
+  isSyncingOrders: boolean;
+  onSyncOrders: () => void;
+  onOpenSuppliers: () => void;
+  onOpenQueue: () => void;
+  firstReorderRec: Recommendation | null;
+  quickStartResult: QuickStartResult | null;
+  onQuickStartComplete: (result: QuickStartResult) => Promise<void>;
+}) {
+  const [selectedSupplierId, setSelectedSupplierId] = useState("");
+  const [supplierName, setSupplierName] = useState("");
+  // Never pre-fill a fabricated factory lead time.
+  const [leadTimeDays, setLeadTimeDays] = useState("");
+  const [bufferDays, setBufferDays] = useState("0");
+  // Never auto-assign the first vendor or pre-select the entire store.
+  const [selectedVariantIds, setSelectedVariantIds] = useState<string[]>([]);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const physicalSnapshots = useMemo(
+    () =>
+      snapshots.filter((variant) => {
+        const label = `${variant.productTitle} ${variant.title} ${variant.sku || ""}`.toLowerCase();
+        return !label.includes("gift card");
+      }),
+    [snapshots],
+  );
+  const mappingByVariantId = useMemo(
+    () => new Map(mappings.map((mapping) => [mapping.variantSnapshotId, mapping])),
+    [mappings],
+  );
+  const velocityByVariantId = useMemo(
+    () => new Map(salesVelocity.map((velocity) => [velocity.variantSnapshotId, velocity])),
+    [salesVelocity],
+  );
+  const selectedContainsMapped = selectedVariantIds.some((id) => mappingByVariantId.has(id));
+  const parsedLeadTime = Number(leadTimeDays);
+  const parsedBuffer = bufferDays.trim() === "" ? 0 : Number(bufferDays);
+  const hasSupplierInput = Boolean(selectedSupplierId) || supplierName.trim().length > 0;
+  const hasValidLeadTime = Number.isInteger(parsedLeadTime) && parsedLeadTime >= 1 && parsedLeadTime <= 365;
+  const hasValidBuffer = Number.isInteger(parsedBuffer) && parsedBuffer >= 0 && parsedBuffer <= 180;
+  const canSubmit =
+    Boolean(shop) &&
+    hasSupplierInput &&
+    hasValidLeadTime &&
+    hasValidBuffer &&
+    selectedVariantIds.length > 0 &&
+    (!selectedContainsMapped || confirmOverwrite) &&
+    !isSubmitting;
+
+  const toggleVariant = (variantId: string) => {
+    setSelectedVariantIds((current) =>
+      current.includes(variantId) ? current.filter((id) => id !== variantId) : [...current, variantId],
+    );
+  };
+
+  const submitQuickStart = async () => {
+    if (!shop || !canSubmit) return;
+    setIsSubmitting(true);
+    setFormError(null);
+    try {
+      const payload = await fetchJson<QuickStartResult>(
+        `/api/quick-start/lead-time?shop=${encodeURIComponent(shop)}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            supplierId: selectedSupplierId || undefined,
+            supplierName: selectedSupplierId ? undefined : supplierName.trim(),
+            factoryLeadTimeDays: parsedLeadTime,
+            reorderBufferDays: parsedBuffer,
+            variantSnapshotIds: selectedVariantIds,
+            overwriteExisting: confirmOverwrite,
+          }),
+        },
+      );
+      await onQuickStartComplete(payload);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "Unable to save factory lead time");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const firstProduct = firstReorderRec
+    ? snapshots.find((variant) => (variant.id || variant.shopifyVariantId) === firstReorderRec.variantSnapshotId)
+    : undefined;
+  const doneCount =
+    Number(snapshots.length > 0 && hasSyncedOrders) +
+    Number(hasMappedSupplier) +
+    Number(Boolean(firstReorderRec));
+
+  return (
+    <Card>
+      <BlockStack gap="400">
+        <InlineStack align="space-between" blockAlign="center" wrap>
+          <BlockStack gap="050">
+            <Text as="h2" variant="headingMd">Quick Start: Get your first real reorder date</Text>
+            <Text as="p" variant="bodySm" tone="subdued">
+              Enter your real factory lead time and confirm which products it applies to. No defaults or sales are fabricated.
+            </Text>
+          </BlockStack>
+          <Badge tone={doneCount === 3 ? "success" : "info"}>{`${doneCount} / 3 done`}</Badge>
+        </InlineStack>
+
+        <InlineGrid columns={{ xs: 1, md: 3 }} gap="300">
+          <Card>
+            <BlockStack gap="200">
+              <InlineStack align="space-between" blockAlign="center">
+                <Text as="h3" variant="headingSm">1. Products &amp; 30d orders</Text>
+                <Badge
+                  tone={
+                    autoOrderSyncState.status === "failed"
+                      ? "critical"
+                      : snapshots.length > 0 && hasSyncedOrders
+                        ? hasPositiveSales
+                          ? "success"
+                          : "attention"
+                        : "info"
+                  }
+                >
+                  {autoOrderSyncState.status === "running"
+                    ? "Syncing"
+                    : autoOrderSyncState.status === "failed"
+                      ? "Action needed"
+                      : snapshots.length > 0 && hasSyncedOrders
+                        ? hasPositiveSales
+                          ? "Synced"
+                          : "0 orders"
+                        : "Pending"}
+                </Badge>
+              </InlineStack>
+              <Text as="p" variant="bodySm" tone="subdued">
+                {autoOrderSyncState.message ||
+                  (snapshots.length === 0
+                    ? "No products found in this store yet."
+                    : !hasSyncedOrders
+                      ? "Sync 30 days of order history to calculate real daily sales."
+                      : hasPositiveSales
+                        ? `Ready (${snapshots.length} variants synced).`
+                        : "0 orders found in the last 30 days — no sales velocity is fabricated.")}
+              </Text>
+              <Button size="slim" onClick={onSyncOrders} loading={isSyncingOrders}>
+                {hasSyncedOrders ? "Re-sync Orders" : "Sync Order History"}
+              </Button>
+            </BlockStack>
+          </Card>
+
+          <Card>
+            <BlockStack gap="200">
+              <InlineStack align="space-between" blockAlign="center">
+                <Text as="h3" variant="headingSm">2. Real factory lead time</Text>
+                <Badge tone={hasMappedSupplier ? "success" : "attention"}>
+                  {hasMappedSupplier ? `${mappings.length} mapped` : "Required"}
+                </Badge>
+              </InlineStack>
+              <Text as="p" variant="bodySm" tone="subdued">
+                {hasMappedSupplier
+                  ? `${suppliers.length} supplier(s) configured. Manage all mappings below.`
+                  : "Enter your actual production/lead time days and select matching products."}
+              </Text>
+              <Button size="slim" onClick={onOpenSuppliers}>
+                Manage all suppliers
+              </Button>
+            </BlockStack>
+          </Card>
+
+          <Card>
+            <BlockStack gap="200">
+              <InlineStack align="space-between" blockAlign="center">
+                <Text as="h3" variant="headingSm">3. First reorder date</Text>
+                <Badge tone={firstReorderRec ? "success" : "info"}>
+                  {firstReorderRec ? "Ready" : "Waiting"}
+                </Badge>
+              </InlineStack>
+              {firstReorderRec ? (
+                <BlockStack gap="050">
+                  <Text as="p" variant="bodySm" fontWeight="semibold">
+                    {firstProduct ? `${firstProduct.productTitle} — ${firstProduct.title}` : "Configured SKU"}
+                  </Text>
+                  <Text as="p" variant="bodySm">
+                    {`Order by ${formatDate(firstReorderRec.latestReorderDate!)} (${firstReorderRec.inventoryCoverDays ?? "—"}d cover)`}
+                  </Text>
+                </BlockStack>
+              ) : (
+                <Text as="p" variant="bodySm" tone="subdued">
+                  {quickStartResult && !quickStartResult.hasSalesData
+                    ? "Lead time saved — waiting for real order history (no sales fabricated)."
+                    : "Save a real lead time and matching products below to calculate your first date."}
+                </Text>
+              )}
+              <Button size="slim" onClick={onOpenQueue}>
+                View reorder queue
+              </Button>
+            </BlockStack>
+          </Card>
+        </InlineGrid>
+
+        {physicalSnapshots.length > 0 && !firstReorderRec ? (
+          <Card>
+            <BlockStack gap="300">
+              <Text as="h3" variant="headingSm">Configure first supplier lead time</Text>
+              {ordersSyncResult && ordersSyncResult.ordersScanned === 0 ? (
+                <Banner tone="info">
+                  <p>0 orders found in the last 30 days. You can still save your real factory lead time now; reorder dates will appear once real orders exist.</p>
+                </Banner>
+              ) : null}
+              <InlineGrid columns={{ xs: 1, md: 3 }} gap="300">
+                <Select
+                  label="Supplier"
+                  value={selectedSupplierId}
+                  options={[
+                    { label: "Create new supplier", value: "" },
+                    ...suppliers.map((item) => ({ label: item.name, value: item.id })),
+                  ]}
+                  onChange={setSelectedSupplierId}
+                />
+                {!selectedSupplierId ? (
+                  <TextField
+                    label="New supplier name"
+                    value={supplierName}
+                    onChange={setSupplierName}
+                    placeholder="e.g. Shenzhen Factory A"
+                    autoComplete="off"
+                  />
+                ) : null}
+                <TextField
+                  label="Factory lead time (days)"
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={leadTimeDays}
+                  onChange={setLeadTimeDays}
+                  placeholder="Enter real days"
+                  helpText="Required. Enter your real factory lead time (no default assumed)."
+                  autoComplete="off"
+                />
+                <TextField
+                  label="Safety buffer (days)"
+                  type="number"
+                  min={0}
+                  max={180}
+                  value={bufferDays}
+                  onChange={setBufferDays}
+                  helpText="Optional extra buffer days."
+                  autoComplete="off"
+                />
+              </InlineGrid>
+
+              <BlockStack gap="200">
+                <Text as="p" variant="bodySm" fontWeight="semibold">
+                  Confirm products supplied by this factory ({selectedVariantIds.length} selected)
+                </Text>
+                <div style={{ maxHeight: "220px", overflowY: "auto", border: "1px solid #e1e3e5", borderRadius: "8px", padding: "8px 12px" }}>
+                  <BlockStack gap="150">
+                    {physicalSnapshots.map((variant) => {
+                      const variantId = variant.id || variant.shopifyVariantId;
+                      const checked = selectedVariantIds.includes(variantId);
+                      const existingMapping = mappingByVariantId.get(variantId);
+                      const velocity = velocityByVariantId.get(variantId);
+                      return (
+                        <label
+                          key={variantId}
+                          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", cursor: "pointer" }}
+                        >
+                          <span style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleVariant(variantId)}
+                            />
+                            <span>
+                              {variant.title && variant.title !== "Default Title"
+                                ? `${variant.productTitle} — ${variant.title}`
+                                : variant.productTitle}
+                              {variant.sku ? ` (${variant.sku})` : ""}
+                            </span>
+                          </span>
+                          <span style={{ fontSize: "12px", color: "#6d7175" }}>
+                            {`Stock: ${variant.inventoryQuantity} · Sales: ${velocity ? `${velocity.estimatedDailySales.toFixed(2)}/d` : "Pending"}`}
+                            {existingMapping ? " · Already mapped" : ""}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </BlockStack>
+                </div>
+                {selectedContainsMapped ? (
+                  <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                    <input
+                      type="checkbox"
+                      checked={confirmOverwrite}
+                      onChange={(event) => setConfirmOverwrite(event.target.checked)}
+                    />
+                    <span>Confirm overwriting existing supplier mapping(s) for the selected product(s).</span>
+                  </label>
+                ) : null}
+              </BlockStack>
+
+              {formError ? <Banner tone="critical"><p>{formError}</p></Banner> : null}
+              <InlineStack gap="300">
+                <Button
+                  variant="primary"
+                  onClick={() => void submitQuickStart()}
+                  loading={isSubmitting}
+                  disabled={!canSubmit}
+                >
+                  Save &amp; Calculate First Reorder Date
+                </Button>
+                <Button onClick={onOpenSuppliers}>Open full supplier management</Button>
+              </InlineStack>
+            </BlockStack>
+          </Card>
+        ) : null}
+      </BlockStack>
+    </Card>
+  );
+}
+
 function BillingButton({
   billingState,
   loading,
@@ -1467,23 +1944,26 @@ function BillingSummary({ billingState, onCancel, cancelling }: { billingState: 
 function Orders({
   products,
   ordersSyncResult,
+  autoOrderSyncState,
   salesVelocity,
   isSyncingOrders,
   onSyncOrders,
 }: {
   products: VariantSnapshot[];
   ordersSyncResult: OrdersSyncResult | null;
+  autoOrderSyncState: AutoOrderSyncState;
   salesVelocity: SalesVelocity[];
   isSyncingOrders: boolean;
   onSyncOrders: () => void;
 }) {
   const productByVariantId = new Map(products.map((product) => [product.shopifyVariantId, product]));
+  const hasAnySales = salesVelocity.some((item) => item.unitsSold > 0);
 
   if (!ordersSyncResult && salesVelocity.length === 0) {
     return (
       <Card>
         <EmptyState
-          heading="No order history synced yet"
+          heading={autoOrderSyncState.status === "failed" ? "Order sync failed" : "No order history synced yet"}
           action={{
             content: "Sync Order History",
             onAction: onSyncOrders,
@@ -1491,7 +1971,10 @@ function Orders({
           }}
           image={emptyStateImage}
         >
-          <p>Sync your Shopify order history to calculate sales velocity and accurate reorder timing recommendations for Chinese holidays.</p>
+          <p>
+            {autoOrderSyncState.message ||
+              "Sync your Shopify order history to calculate sales velocity and accurate reorder timing recommendations for Chinese holidays."}
+          </p>
         </EmptyState>
       </Card>
     );
@@ -1499,6 +1982,11 @@ function Orders({
 
   return (
     <BlockStack gap="400">
+      {!hasAnySales ? (
+        <Banner tone="info" title="No orders with sales in the last 30 days">
+          <p>0 orders found in the last 30 days — no sales velocity is fabricated. Reorder dates will be calculated once real order history exists.</p>
+        </Banner>
+      ) : null}
       <Card>
         <BlockStack gap="300">
           <InlineStack align="space-between" blockAlign="center">
@@ -1506,9 +1994,9 @@ function Orders({
             <Button onClick={onSyncOrders} loading={isSyncingOrders}>Sync Order History</Button>
           </InlineStack>
           <InlineGrid columns={{ xs: 1, md: 4 }} gap="300">
-            <SyncResultMetric label="Orders scanned" value={ordersSyncResult?.ordersScanned.toString()??"Saved snapshot"} />
+            <SyncResultMetric label="Orders scanned" value={ordersSyncResult ? ordersSyncResult.ordersScanned.toString() : "Saved snapshot"} />
             <SyncResultMetric label="Variants with sales" value={salesVelocity.filter(item => item.unitsSold > 0).length.toString()} />
-            <SyncResultMetric label="Daily sales ready" value={salesVelocity.length ? "Yes" : "Pending"} />
+            <SyncResultMetric label="Daily sales ready" value={hasAnySales ? "Yes" : "No orders"} />
             <SyncResultMetric label="Analysis window" value={`${ordersSyncResult?.windowDays??salesVelocity[0]?.windowDays??30} days`} />
           </InlineGrid>
           {ordersSyncResult?.lastOrderCreatedAt && (
