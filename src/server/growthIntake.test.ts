@@ -19,6 +19,27 @@ test("Exact allowlists block spoofed conversions, arbitrary strings, queries and
     assert.equal(parseWebEvent({...evt,...values}),null);
   assert.ok(parseWebEvent({...evt,utm_source:null,utm_medium:null,utm_campaign:null}));
 });
+test("German RSS landing pages accept only approved paths, including agency referrals", () => {
+  for (const landing_path of [
+    "/de/",
+    "/de/bestellfrist-fruehlingsfest-2027/",
+    "/de/chinesisches-neujahr-2027-lieferkette/",
+    "/de/fabrikferien-china-2027/",
+    "/de/lieferzeiten-checkliste/",
+    "/de/nachbestellrechner/",
+    "/de/stocky-alternative/",
+    "/de/transportzeit-china/"
+  ]) {
+    for (const event_type of ["landing_view", "app_store_cta_click", "app_store_redirect"]) {
+      assert.ok(parseWebEvent({ ...evt, landing_path, event_type,
+        utm_source: "agency_outreach", utm_medium: "email", utm_campaign: "growth_engine_v1" }));
+    }
+  }
+  for (const landing_path of ["/de/private/", "/de/lieferzeiten-checkliste/?id=1", "/de/feed.xml"]) {
+    assert.equal(parseWebEvent({ ...evt, landing_path }), null);
+  }
+});
+
 async function sandbox(work:(db:PrismaClient)=>Promise<void>){
   const dir=mkdtempSync(join(tmpdir(),"growth-"));
   const db=new PrismaClient({datasourceUrl:"file:"+join(dir,"new.db")});
