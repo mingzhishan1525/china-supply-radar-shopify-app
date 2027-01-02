@@ -72,6 +72,32 @@ test("HTTP CORS + DNT + size + deduplication + isolated tests + rate limit + exp
     assert.equal((await expireEvents(db)).count,1);
   } finally {server.close();}
 }));
+test("calculator funnel events persist on allowed tool paths only", () => sandbox(async (db) => {
+  const server = createServer(webIntake(db));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = (server.address() as { port: number }).port;
+    const post = async (event_type: string, landing_path: string) => (await fetch(
+      `http://127.0.0.1:${port}/api/events`,
+      {
+        method: "POST",
+        headers: { origin: "https://chinasupplyradar.com", "Content-Type": "application/json" },
+        body: JSON.stringify({ ...evt, event_id: crypto.randomUUID(), event_type, landing_path }),
+      },
+    )).status;
+    const deadline = "/tools/reorder-deadline-calculator/";
+    for (const slug of ["reorder-deadline", "holiday", "reorder", "stockout-risk"]) {
+      assert.equal(await post("calculator_used", `/tools/${slug}-calculator/`), 201);
+    }
+    assert.equal(await post("csv_export", deadline), 201);
+    assert.equal(await post("app_store_cta_click", deadline), 201);
+    assert.equal(await post("calculator_used", "/tools/"), 422);
+    assert.equal(await post("csv_export", "/tools/reorder-calculator/"), 422);
+    assert.equal(await db.growthEvent.count({ where: { isTest: true } }), 6);
+  } finally {
+    server.close();
+  }
+}));
 test("App events are installation scoped. No backfill, no false cancellation, cleanup cascades",()=>sandbox(async db=>{
   const config={} as AppConfig;
   bindGrowthStore(config,db);

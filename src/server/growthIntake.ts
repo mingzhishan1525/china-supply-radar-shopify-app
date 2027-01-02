@@ -3,7 +3,16 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
 
 const site = "https://chinasupplyradar.com";
-const webTypes = new Set(["landing_view","app_store_cta_click","app_store_redirect"]);
+const webTypes = new Set([
+  "landing_view", "app_store_cta_click", "app_store_redirect", "calculator_used", "csv_export",
+]);
+const deadlineToolPath = "/tools/reorder-deadline-calculator/";
+const toolPaths = new Set([
+  "/tools/holiday-calculator/",
+  "/tools/reorder-calculator/",
+  deadlineToolPath,
+  "/tools/stockout-risk-calculator/",
+]);
 const sources = new Map([
   ["shopify-community","forum"],["shopify_community","forum"],["agency_outreach","email"],
   ["pitchwall","directory"],["shopify-app-store","marketplace"],
@@ -66,9 +75,7 @@ const paths = new Set([
   "/support/",
   "/terms/",
   "/tools/",
-  "/tools/holiday-calculator/",
-  "/tools/reorder-calculator/",
-  "/tools/stockout-risk-calculator/",
+  ...toolPaths,
 ]);
 
 export function parseWebEvent(input: unknown) {
@@ -80,6 +87,8 @@ export function parseWebEvent(input: unknown) {
   if (typeof id !== "string" || !uuid.test(id) || typeof isTest !== "boolean" ||
       typeof eventType !== "string" || !webTypes.has(eventType) ||
       typeof landingPath !== "string" || !paths.has(landingPath)) return null;
+  if (eventType === "calculator_used" && !toolPaths.has(landingPath)) return null;
+  if (eventType === "csv_export" && landingPath !== deadlineToolPath) return null;
   if (referrerOrigin !== null && (typeof referrerOrigin !== "string" || !origins.has(referrerOrigin))) return null;
   if (utmSource !== null && typeof utmSource !== "string") return null;
   if (utmMedium !== null && typeof utmMedium !== "string") return null;
